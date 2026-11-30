@@ -371,7 +371,7 @@ class TestFinalizeStaleSleepsTask:
 
 
 class TestFinalizeQuietAppleWatchSleep:
-    """FORK (port of upstream #1892): the periodic task applies the same rule as the upload path."""
+    """FORK: the periodic task applies the same rule as the upload path."""
 
     def _run(self, db: Session, state: SleepState | None) -> tuple[MagicMock, MagicMock, str]:
         user_id = str(uuid4())
@@ -388,9 +388,9 @@ class TestFinalizeQuietAppleWatchSleep:
             finalize_stale_sleeps()
         return mock_redis, mock_finish_sleep, user_id
 
-    def _state(self, received_ago: int, watch_sleep: bool) -> SleepState:
+    def _state(self, received_ago: int, watch_sleep: bool, ended_ago: int = 40) -> SleepState:
         now = datetime.now(timezone.utc)
-        woke_up = now - timedelta(minutes=40)
+        woke_up = now - timedelta(minutes=ended_ago)
         return SleepState(
             uuid=str(uuid4()),
             source_name="Apple Watch",
@@ -412,14 +412,14 @@ class TestFinalizeQuietAppleWatchSleep:
         mock_finish_sleep.assert_called_once_with(db, user_id, state)
 
     @pytest.mark.parametrize(
-        ("received_ago", "watch_sleep"),
-        [(5, True), (20, False)],
-        ids=["watch-still-uploading", "not-apple-watch"],
+        ("ended_ago", "received_ago", "watch_sleep"),
+        [(40, 0, True), (10, 5, True), (40, 20, False)],
+        ids=["watch-upload-settling", "watch-just-woke", "not-apple-watch"],
     )
     def test_leaves_a_session_open_until_its_rule_is_met(
-        self, received_ago: int, watch_sleep: bool, db: Session, mock_celery_app: MagicMock
+        self, ended_ago: int, received_ago: int, watch_sleep: bool, db: Session, mock_celery_app: MagicMock
     ) -> None:
-        _, mock_finish_sleep, _ = self._run(db, self._state(received_ago=received_ago, watch_sleep=watch_sleep))
+        _, mock_finish_sleep, _ = self._run(db, self._state(received_ago, watch_sleep, ended_ago))
 
         mock_finish_sleep.assert_not_called()
 
@@ -432,6 +432,6 @@ class TestFinalizeQuietAppleWatchSleep:
         mock_finish_sleep.assert_not_called()
 
     def test_a_live_session_stays_in_the_active_set(self, db: Session, mock_celery_app: MagicMock) -> None:
-        mock_redis, _, _ = self._run(db, self._state(received_ago=5, watch_sleep=True))
+        mock_redis, _, _ = self._run(db, self._state(received_ago=0, watch_sleep=True))
 
         mock_redis.srem.assert_not_called()

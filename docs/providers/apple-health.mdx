@@ -96,14 +96,14 @@ HealthKit has no sleep session object, only stage samples, so Open Wearables bui
 
 1. The app with the SDK uploads new sleep samples when iOS wakes it (HealthKit background delivery or a background refresh). Samples an Apple Watch records usually reach the phone after waking, sometimes hours later: iOS decides when the watch syncs with the phone.
 2. Open Wearables keeps one open session per user, joining every writer's samples (Apple Watch, iPhone, and apps such as AutoSleep) that fall within `SLEEP_END_GAP_MINUTES` (120) of each other. It closes the session:
-   - when it holds Apple Watch sleep, 15 minutes after the last upload that added samples to it (`SLEEP_UPLOAD_QUIET_MINUTES`), since the watch writes the whole night after waking;
+   - when it holds Apple Watch sleep, 15 minutes after its last sample (`SLEEP_WATCH_END_QUIET_MINUTES`), counted from the last upload if the sample ends after it, and not sooner than 15 seconds after the last upload that added samples to it (`SLEEP_UPLOAD_SETTLE_SECONDS`), so batches that follow each other closely join one night;
    - otherwise, `SLEEP_END_GAP_MINUTES` after its last sample;
    - for a night uploaded later than that, as soon as it arrives.
 
-   Due sessions are closed every 5 minutes (`SLEEP_SYNC_INTERVAL_SECONDS`, 300).
+   An upload that adds samples to an Apple Watch night and leaves it open schedules one check for the moment it can close. Due sessions are also closed every 5 minutes (`SLEEP_SYNC_INTERVAL_SECONDS`, 300).
 3. A piece of the same night that arrives after it was closed — within `SLEEP_END_GAP_MINUTES` — is merged into the stored night, whichever writer recorded it, and `sleep.created` is sent again for the merged night. The merged night keeps the stored night's source and device. When the piece comes from another writer, generic "asleep" time is kept wherever no detailed or awake stage covers it; where one does, that stage counts. Generic time inside a late piece that has detailed stages of its own is not counted, as before; only the stored night's generic sleep, or that of a piece with no detailed stages, is kept.
 
-An Apple Watch night is usually available 15 to 20 minutes after the phone uploads it, which can be hours after waking up.
+An Apple Watch night that ended more than 15 minutes ago is usually available within half a minute of its upload, which can be hours after waking up. One uploaded sooner is available 15 minutes after it ended. A watch can deliver the last part of a night late, so a stored night can grow.
 
 <Note>
 An iPhone that records only time in bed is stored as generic sleep. If that record is stored before the watch's night arrives (a watch more than 2 hours late, or a history upload), its in-bed time outside the watch's stages is counted as sleep, and its time in bed is at least that total plus the watch's awake time.
