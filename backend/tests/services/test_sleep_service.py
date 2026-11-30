@@ -17,6 +17,7 @@ import pytest
 from sqlalchemy.orm import Session
 
 from app.constants.sleep import SleepStageType
+from app.integrations.celery.tasks.finalize_stale_sleep_task import finalize_stale_sleeps
 from app.models import DataSource, EventRecord, SleepDetails
 from app.schemas.model_crud.activities import (
     EventRecordCreate,
@@ -29,6 +30,7 @@ from app.schemas.providers.mobile_sdk import (
 )
 from app.services.sdk.sleep_service import (
     _calculate_final_metrics,
+    delete_sleep_state,
     finish_sleep,
     handle_sleep_data,
     is_ready_to_finish,
@@ -846,8 +848,10 @@ class TestHistoricalBulkUploadMerging:
 
 
 class TestReadyToFinish:
-    """FORK (port of upstream #1892): a session closes after the end gap, and one holding Apple
-    Watch sleep also once uploads to it go quiet for ``sleep_upload_quiet_minutes``.
+    """FORK: a session closes after the end gap, and one holding Apple Watch sleep also once
+    ``sleep_watch_end_quiet_minutes`` have passed since its last sample and its uploads have
+    settled for ``sleep_upload_settle_seconds``. Upstream #1892 counts the 15 minutes from the
+    last upload instead.
 
     The fork keeps one open session per user (upstream keys one per writer app, #1876), so these
     cases are upstream's tests adapted to a single state saved with ``redis.set``.
@@ -860,7 +864,7 @@ class TestReadyToFinish:
     THIRD_PARTY_ON_WATCH = {"appId": "com.tantsissa.AutoSleep", "deviceType": "watch", "deviceModel": "Watch7,1"}
 
     def _state(
-        self, ended_ago: int, received_ago: int | None, watch_sleep: bool = True, now: datetime = NOW
+        self, ended_ago: float, received_ago: float | None, watch_sleep: bool = True, now: datetime = NOW
     ) -> SleepState:
         end = now - timedelta(minutes=ended_ago)
         return SleepState(
@@ -911,11 +915,22 @@ class TestReadyToFinish:
     def test_any_session_closes_after_the_end_gap(self) -> None:
         assert is_ready_to_finish(self._state(ended_ago=120, received_ago=0, watch_sleep=False), self.NOW)
 
-    def test_an_apple_watch_session_closes_after_a_quiet_period(self) -> None:
-        assert is_ready_to_finish(self._state(ended_ago=40, received_ago=15), self.NOW)
+    def test_an_apple_watch_night_over_for_15_minutes_closes_once_its_upload_settles(self) -> None:
+        """Woke at 08:00, opened the app at 08:30: the 30 minutes already passed are not waited again."""
+        assert is_ready_to_finish(self._state(ended_ago=30, received_ago=15 / 60), self.NOW)
 
-    def test_an_apple_watch_session_stays_open_while_uploads_arrive(self) -> None:
-        assert not is_ready_to_finish(self._state(ended_ago=40, received_ago=14), self.NOW)
+    def test_an_apple_watch_night_closes_15_minutes_after_its_last_sample(self) -> None:
+        assert is_ready_to_finish(self._state(ended_ago=15, received_ago=10), self.NOW)
+
+    def test_an_apple_watch_night_stays_open_before_15_minutes_have_passed(self) -> None:
+        assert not is_ready_to_finish(self._state(ended_ago=15 - 1 / 60, received_ago=10), self.NOW)
+
+    def test_a_sample_ending_after_its_upload_counts_from_the_upload(self) -> None:
+        """A clock ahead of ours must not hold the night open past 15 minutes."""
+        assert is_ready_to_finish(self._state(ended_ago=-180, received_ago=15), self.NOW)
+
+    def test_an_apple_watch_night_stays_open_while_its_upload_settles(self) -> None:
+        assert not is_ready_to_finish(self._state(ended_ago=40, received_ago=14 / 60), self.NOW)
 
     def test_a_session_without_apple_watch_sleep_waits_for_the_end_gap(self) -> None:
         assert not is_ready_to_finish(self._state(ended_ago=40, received_ago=30, watch_sleep=False), self.NOW)
@@ -951,7 +966,7 @@ class TestReadyToFinish:
     def test_a_fresh_watch_upload_stays_open(
         self, mock_redis_func: MagicMock, mock_finish_sleep: MagicMock, mock_finalize: MagicMock, db: Session
     ) -> None:
-        """The quiet period starts at the upload, so the night is not closed in the same call."""
+        """The settle time starts at the upload, so the night's other batches join it first."""
         mock_redis_func.return_value.get.return_value = None
         woke_up = datetime.now(timezone.utc) - timedelta(minutes=30)
         sample = ("light", (woke_up - timedelta(hours=1)).isoformat(), woke_up.isoformat(), self.WATCH)
@@ -963,10 +978,10 @@ class TestReadyToFinish:
     @patch("app.integrations.celery.tasks.finalize_stale_sleep_task.finalize_stale_sleeps")
     @patch("app.services.sdk.sleep_service.finish_sleep")
     @patch("app.services.sdk.sleep_service.get_redis_client")
-    def test_a_new_upload_restarts_the_quiet_period(
+    def test_a_new_upload_restarts_the_settle_time(
         self, mock_redis_func: MagicMock, mock_finish_sleep: MagicMock, mock_finalize: MagicMock, db: Session
     ) -> None:
-        """A session already quiet for 20 minutes is not closed by the upload that extends it."""
+        """A settled session is not closed by the upload that extends it."""
         now = datetime.now(timezone.utc)
         existing = self._state(ended_ago=40, received_ago=20, now=now)
         mock_redis_func.return_value.get.return_value = existing.model_dump_json()
@@ -1100,13 +1115,111 @@ class TestReadyToFinish:
         mock_finish_sleep.assert_called_once()
 
 
+class TestCheckAfterTheUploadSettles:
+    """FORK: an upload that leaves an Apple Watch night open schedules one check for the moment the
+    night can close, so it does not wait for the next periodic run.
+    """
+
+    WATCH = TestReadyToFinish.WATCH
+    IPHONE = TestReadyToFinish.IPHONE
+
+    def _countdowns(
+        self, db: Session, ended_ago: float, source: dict, stage: str = "light", existing: SleepState | None = None
+    ) -> list[int]:
+        end = datetime.now(timezone.utc) - timedelta(minutes=ended_ago)
+        payload = TestReadyToFinish()._payload(
+            [(stage, (end - timedelta(hours=1)).isoformat(), end.isoformat(), source)]
+        )
+        with (
+            patch("app.services.sdk.sleep_service.get_redis_client") as redis,
+            patch("app.services.sdk.sleep_service.finish_sleep"),
+            patch("app.integrations.celery.tasks.finalize_stale_sleep_task.finalize_stale_sleeps") as task,
+        ):
+            redis.return_value.get.return_value = existing.model_dump_json() if existing else None
+            handle_sleep_data(db, payload, str(uuid4()))
+            task.delay.assert_called_once_with()
+            return [c.kwargs["countdown"] for c in task.apply_async.call_args_list]
+
+    def test_a_night_already_over_is_checked_when_the_upload_settles(self, db: Session) -> None:
+        assert self._countdowns(db, ended_ago=30, source=self.WATCH) == [16]
+
+    def test_a_night_just_over_is_checked_15_minutes_after_its_end(self, db: Session) -> None:
+        [countdown] = self._countdowns(db, ended_ago=5, source=self.WATCH)
+
+        assert 598 <= countdown <= 601
+
+    def test_a_sample_ending_after_its_upload_is_checked_15_minutes_after_the_upload(self, db: Session) -> None:
+        [countdown] = self._countdowns(db, ended_ago=-180, source=self.WATCH)
+
+        assert countdown == 901
+
+    def test_a_night_sent_in_several_batches_is_written_once(self, db: Session) -> None:
+        """Batches 7 seconds apart: each one's check runs, only the last writes, holding every stage."""
+        store: dict[str, str] = {}
+        redis = MagicMock()
+        redis.get.side_effect = store.get
+        redis.set.side_effect = lambda k, v: store.update({k: v})
+        redis.delete.side_effect = lambda k: store.pop(k, None)
+        user_id = str(uuid4())
+        redis.smembers.return_value = {user_id}
+        sent = datetime.now(timezone.utc)
+        written: list[SleepState] = []
+
+        def write(_db: Session, uid: str, state: SleepState) -> None:
+            written.append(state)
+            delete_sleep_state(uid)
+
+        service, task = "app.services.sdk.sleep_service", "app.integrations.celery.tasks.finalize_stale_sleep_task"
+        with (
+            patch(f"{service}.get_redis_client", return_value=redis),
+            patch(f"{task}.get_redis_client", return_value=redis),
+            patch(f"{task}.SessionLocal") as session_local,
+            patch(f"{service}.finish_sleep", side_effect=write),
+            patch(f"{task}.finish_sleep", side_effect=write),
+            patch.object(finalize_stale_sleeps, "delay"),
+            patch.object(finalize_stale_sleeps, "apply_async") as apply_async,
+        ):
+            session_local.return_value.__enter__.return_value = db
+            checks_at: list[datetime] = []
+            for batch, ended_ago in enumerate((90, 60, 30)):
+                arrives = sent + timedelta(seconds=7 * batch)
+                end = sent - timedelta(minutes=ended_ago)
+                sample = ("light", (end - timedelta(minutes=30)).isoformat(), end.isoformat(), self.WATCH)
+                with patch(f"{service}.datetime") as clock:
+                    clock.now.return_value = arrives
+                    handle_sleep_data(db, TestReadyToFinish()._payload([sample]), user_id)
+                checks_at.append(arrives + timedelta(seconds=apply_async.call_args.kwargs["countdown"]))
+            assert apply_async.call_count == 3
+            writes_after_each_check: list[int] = []
+            for check_at in checks_at:
+                with patch(f"{task}.datetime") as clock:
+                    clock.now.return_value = check_at
+                    finalize_stale_sleeps()
+                writes_after_each_check.append(len(written))
+
+        assert writes_after_each_check == [0, 0, 1]
+        assert len(written[0].stages) == 3
+
+    def test_a_session_without_apple_watch_sleep_schedules_no_check(self, db: Session) -> None:
+        assert self._countdowns(db, ended_ago=30, source=self.IPHONE) == []
+
+    def test_a_night_closed_by_its_own_upload_schedules_no_check(self, db: Session) -> None:
+        """A history upload closes each payload at once; it must not queue a check per payload."""
+        assert self._countdowns(db, ended_ago=121, source=self.WATCH) == []
+
+    def test_an_upload_without_usable_sleep_schedules_no_check(self, db: Session) -> None:
+        existing = TestReadyToFinish()._state(ended_ago=5, received_ago=1, now=datetime.now(timezone.utc))
+
+        assert self._countdowns(db, ended_ago=5, source=self.WATCH, stage="napping", existing=existing) == []
+
+
 class TestLatePieceFromAnotherWriter:
     """FORK (with the port of upstream #1892): a piece of an Apple Health night that arrives after
     the night was closed merges into it whichever writer recorded it, as it would have joined the
     one open session while the night was still open. Real database, no mocked service: the merge
     is a query, and a mocked seam would hide which records it can reach.
 
-    Without this an Apple Watch night closed after the 15-minute quiet period, followed by a later
+    Without this an Apple Watch night closed after the 15-minute rule, followed by a later
     AutoSleep or Oura copy (or a later Watch piece in a night the iPhone opened), was stored as a
     second overlapping record of the same provider.
     """

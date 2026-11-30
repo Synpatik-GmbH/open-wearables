@@ -1,5 +1,6 @@
 import contextlib
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from logging import getLogger
@@ -85,18 +86,30 @@ def delete_sleep_state(user_id: str) -> None:
 
 
 def is_ready_to_finish(state: SleepState, now: datetime) -> bool:
-    """True after the end gap, or for a session with Apple Watch sleep once its uploads go quiet.
-
-    FORK (port of upstream #1892): the Watch hands the phone the whole night after waking, so
-    once uploads stop for ``sleep_upload_quiet_minutes`` the night is complete; any other session
-    still waits ``sleep_end_gap_minutes`` after its last sample.
-    """
+    """True after the end gap, or for a session with Apple Watch sleep once it can close early."""
     if now - as_utc(state.end_time) >= timedelta(minutes=settings.sleep_end_gap_minutes):
         return True
-    return (
-        state.has_apple_watch_sleep
-        and state.last_received_at is not None
-        and now - as_utc(state.last_received_at) >= timedelta(minutes=settings.sleep_upload_quiet_minutes)
+    ready_at = _apple_watch_ready_at(state)
+    return ready_at is not None and now >= ready_at
+
+
+def _apple_watch_ready_at(state: SleepState) -> datetime | None:
+    """When a session with Apple Watch sleep can close, or None for any other session.
+
+    FORK: ``sleep_watch_end_quiet_minutes`` after its last sample, so time already passed when the
+    phone uploads is not waited again, and not before its last upload has settled, so batches of
+    one sync that follow each other closely join one night. A piece that arrives later opens its
+    own session and merges into the stored night when that closes (``finish_sleep``); the awake
+    samples it starts with are dropped, and without Apple Watch sleep it waits the end gap.
+    """
+    if not state.has_apple_watch_sleep or state.last_received_at is None:
+        return None
+    received_at = as_utc(state.last_received_at)
+    # A sample can end after the last upload (a clock ahead of ours): it counts from that upload.
+    ended_at = min(as_utc(state.end_time), received_at)
+    return max(
+        ended_at + timedelta(minutes=settings.sleep_watch_end_quiet_minutes),
+        received_at + timedelta(seconds=settings.sleep_upload_settle_seconds),
     )
 
 
@@ -225,7 +238,8 @@ def handle_sleep_data(
 
     Sleep sessions are tracked in Redis and finalized to the database when ``is_ready_to_finish``
     holds: a gap of more than 2 hours (configurable) since the session's last sample, or, for a
-    session holding Apple Watch sleep, 15 minutes (configurable) since its last upload.
+    session holding Apple Watch sleep, 15 minutes (configurable) since its last sample once its
+    uploads have settled.
 
     A per-user Redis lock serializes concurrent calls so that parallel Celery tasks
     (e.g. from a bulk historical upload) accumulate stages into the same session instead
@@ -250,7 +264,8 @@ def handle_sleep_data(
         - If active session exists: Check gap between new sample and the session window
           * Gap > 2 hours: Finalize existing session, start new one
           * Otherwise: Accumulate sleep stage durations in existing session
-        - Persist state once after the whole batch; dispatch the stale-sleep task
+        - Persist state once after the whole batch; dispatch the stale-sleep task, and again for
+          the moment an Apple Watch night this upload added to can close
     """
     redis_client = get_redis_client()
     lock = redis_client.lock(f"sleep:lock:{user_id}", timeout=30, blocking_timeout=15)
@@ -271,6 +286,7 @@ def handle_sleep_data(
         current_state = load_sleep_state(user_id)
         provider = request.provider
         received = False
+        check_in_seconds: int | None = None
 
         for sjson in ordered_sleep_stages(request.data.sleep):
             # Extract device info
@@ -341,6 +357,9 @@ def handle_sleep_data(
         # creating a separate session.
         if current_state and is_ready_to_finish(current_state, now):
             finish_sleep(db_session, user_id, current_state)
+        elif current_state and received and (ready_at := _apple_watch_ready_at(current_state)):
+            # One second past the moment, so the check never runs just before it.
+            check_in_seconds = math.ceil((ready_at - now).total_seconds()) + 1
 
     finally:
         with contextlib.suppress(Exception):
@@ -352,6 +371,9 @@ def handle_sleep_data(
     # Dispatch the stale-sleep task so sessions that have gone quiet (including
     # other users' sessions) are finalised promptly without waiting for the next beat.
     finalize_stale_sleeps.delay()
+    # FORK: and once more when this night can close, rather than at the next periodic run.
+    if check_in_seconds is not None:
+        finalize_stale_sleeps.apply_async(countdown=check_in_seconds)
 
 
 def _keep_uncovered_generic_sleep(
@@ -427,10 +449,10 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None
 
     # --- Merge with an adjacent existing session if one exists ---
     source_for_lookup = state.source_name if state.source_name != "unknown" else None
-    # FORK (with the port of upstream #1892): an Apple Health night can close 15 minutes after its
-    # last upload, so a piece that arrives later — another app's copy, or a Watch piece in a night
-    # the iPhone opened — merges into it whichever writer recorded it, as it would have joined the
-    # one open session. Every other provider keeps the per-writer merge.
+    # FORK (with the port of upstream #1892): an Apple Health night can close before all of
+    # it has arrived, so a piece that arrives later — another app's copy, or a Watch piece in a
+    # night the iPhone opened — merges into it whichever writer recorded it, as it would have
+    # joined the one open session. Every other provider keeps the per-writer merge.
     cross_writer = state.provider == ProviderName.APPLE
     adjacent = event_record_service.find_adjacent_sleep_record(
         db_session,
