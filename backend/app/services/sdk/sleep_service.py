@@ -98,8 +98,9 @@ def _apple_watch_ready_at(state: SleepState) -> datetime | None:
 
     FORK: ``sleep_watch_end_quiet_minutes`` after its last sample, so time already passed when the
     phone uploads is not waited again, and not before its last upload has settled, so batches of
-    one sync that follow each other closely join one night. A piece that arrives later merges into
-    the stored night (``finish_sleep``).
+    one sync that follow each other closely join one night. A piece that arrives later opens its
+    own session and merges into the stored night when that closes (``finish_sleep``); the awake
+    samples it starts with are dropped, and without Apple Watch sleep it waits the end gap.
     """
     if not state.has_apple_watch_sleep or state.last_received_at is None:
         return None
