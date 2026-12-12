@@ -185,8 +185,8 @@ class DataPointSeriesRepository(
         Handles duplicate records gracefully by catching IntegrityError and
         returning the existing record instead.
 
-        FORK (R-2026-10-23-f): a sample of a series that is never stored
-        (``NOT_KEPT_SERIES``) is not written, and None is returned.
+        FORK (R-2026-10-23-f, glucose/pressure gate 21 Oct 2026): a sample of a series that is
+        never stored (``NOT_KEPT_SERIES``) is not written, and None is returned.
         """
         if not is_kept(creator):
             return None

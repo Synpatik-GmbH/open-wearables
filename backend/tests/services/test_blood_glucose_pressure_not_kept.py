@@ -189,14 +189,70 @@ def test_the_coverage_endpoint_offers_no_glucose_or_pressure() -> None:
 
 APP = Path(__file__).resolve().parents[2] / "app"
 REPOSITORY = APP / "repositories" / "data_point_series_repository.py"
-# Every way the code base could write a row into the series table without the repository.
+# Every shape in which code could write a row into the series table other than through the
+# repository's two filtered methods. A shape that only reads (a query, the model's column types,
+# the filtered repository itself) must not match.
 WRITES = [
-    re.compile(r"insert\s+into\s+data_point_series\b(?!_)", re.IGNORECASE),
-    re.compile(r"copy\s+data_point_series\b(?!_)", re.IGNORECASE),
-    re.compile(r"\b(?:insert|update)\(\s*DataPointSeries\s*\)"),
+    # SQL text: INSERT / COPY / UPDATE / MERGE into the table, schema-qualified or quoted or not.
+    # Not data_point_series_staging or _archive.
+    re.compile(
+        r"\b(?:insert\s+into|copy|update|merge\s+into)\s+(?:\"?\w+\"?\.)?\"?data_point_series\b(?!_)",
+        re.IGNORECASE,
+    ),
+    # SQLAlchemy Core: insert(DataPointSeries...), update(...), and any use of the Table object
+    # other than reading its columns (DataPointSeries.__table__.insert(), insert(...__table__)).
+    re.compile(r"\b(?:insert|update|merge)\(\s*DataPointSeries\b"),
+    re.compile(r"\bDataPointSeries\.__table__(?!\.c\b)"),
+    # The ORM: constructing the model (session.add(DataPointSeries(...)), DataPointSeries(**row)).
     re.compile(r"\bDataPointSeries\("),
-    re.compile(r"bulk_(?:insert|save|update)_(?:mappings|objects)\("),
+    # Bulk ORM writes, whatever they are handed.
+    re.compile(r"\bbulk_(?:insert|save|update)_(?:mappings|objects)\("),
+    # A repository over the model other than the filtered one: the base CrudRepository.create
+    # does not filter. Also a second subclass of CrudRepository[DataPointSeries, ...].
+    re.compile(r"\b(?!DataPointSeriesRepository\b)\w*Repository\(\s*DataPointSeries\b"),
+    re.compile(r"\bCrudRepository\[\s*DataPointSeries\b"),
 ]
+
+WRITE_SHAPES = [
+    'db.execute(text("INSERT INTO data_point_series (id) VALUES (:id)"))',
+    'db.execute(text("insert into public.data_point_series (id) values (:id)"))',
+    "db.execute(text('INSERT INTO \"data_point_series\" (id) VALUES (:id)'))",
+    "db.execute(text('INSERT INTO public.\"data_point_series\" (id) VALUES (:id)'))",
+    'cursor.copy("COPY data_point_series (id) FROM STDIN")',
+    'db.execute(text("UPDATE data_point_series SET value = 1"))',
+    "db.execute(insert(DataPointSeries).values(rows))",
+    "db.execute(insert(DataPointSeries.__table__).values(rows))",
+    "db.execute(DataPointSeries.__table__.insert().values(rows))",
+    "db.execute(update(DataPointSeries).values(value=1))",
+    "db.add(DataPointSeries(**row))",
+    "db.bulk_insert_mappings(DataPointSeries, rows)",
+    "db.bulk_save_objects(objects)",
+    "CrudRepository(DataPointSeries).create(db, sample)",
+    "repo = SomeOtherRepository(DataPointSeries)",
+    "class Raw(CrudRepository[DataPointSeries, A, B]):",
+]
+
+READ_SHAPES = [
+    "self.data_point_repo = DataPointSeriesRepository(DataPointSeries)",
+    "model_columns = DataPointSeries.__table__.c",
+    "select(DataPointSeries.value).where(DataPointSeries.recorded_at >= start)",
+    "db.query(DataPointSeries).filter(DataPointSeries.data_source_id == source_id)",
+    'cursor.execute("TRUNCATE data_point_series_staging")',
+    "stmt = insert(DataPointSeriesArchive).values(chunk)",
+    'if row.relname == "data_point_series":',
+    "Recovery is stored as DataPointSeries (no external_id index), so",
+    'text("SELECT value FROM data_point_series WHERE id = :id")',
+]
+
+
+@pytest.mark.parametrize("shape", WRITE_SHAPES)
+def test_every_write_shape_is_caught(shape: str) -> None:
+    assert any(pattern.search(shape) for pattern in WRITES), shape
+
+
+@pytest.mark.parametrize("shape", READ_SHAPES)
+def test_a_read_or_the_filtered_repository_is_not_flagged(shape: str) -> None:
+    assert not any(pattern.search(shape) for pattern in WRITES), shape
 
 
 def test_nothing_but_the_repository_writes_the_series_table() -> None:
@@ -210,7 +266,7 @@ def test_nothing_but_the_repository_writes_the_series_table() -> None:
     assert writers == ["repositories/data_point_series_repository.py"]
     # ...and inside it, only `create` (one model) and `bulk_create` (the merge) write.
     source = REPOSITORY.read_text()
-    assert len(re.findall(r"insert\s+into\s+data_point_series\b(?!_)", source, re.IGNORECASE)) == 1
+    assert len(WRITES[0].findall(source)) == 1
     assert source.count("self._insert_data_points(") == 1
     assert source.count("self.model(**creation_data)") == 1
 
