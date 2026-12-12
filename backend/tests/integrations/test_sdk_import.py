@@ -12,10 +12,11 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import EventRecord, WorkoutDetails
+from app.models import DataPointSeries, DataSource, EventRecord, SeriesTypeDefinition, WorkoutDetails
 from app.schemas.enums import SeriesType
 from app.schemas.model_crud.activities import EventRecordDetailCreate
 from app.schemas.providers.mobile_sdk import SyncRequest as SDKSyncRequest
@@ -514,6 +515,55 @@ class TestAppleSDKImport:
 
         assert response.types == [SeriesType.steps.value]
         assert response.records_saved == 1
+
+    @pytest.mark.parametrize(
+        ("provider", "record_type", "unit", "value"),
+        [
+            ("apple", "HKQuantityTypeIdentifierBloodGlucose", "mg/dL", 105),
+            ("apple", "HKQuantityTypeIdentifierBloodPressureSystolic", "mmHg", 121),
+            ("apple", "HKQuantityTypeIdentifierBloodPressureDiastolic", "mmHg", 79),
+            ("google", "BLOOD_GLUCOSE", "mmol/L", 5.8),
+            ("google", "BLOOD_PRESSURE_SYSTOLIC", "mmHg", 121),
+            ("google", "BLOOD_PRESSURE_DIASTOLIC", "mmHg", 79),
+            ("samsung", "BLOOD_GLUCOSE", "mmol/L", 5.8),
+            ("samsung", "BLOOD_PRESSURE_SYSTOLIC", "mmHg", 121),
+            ("samsung", "BLOOD_PRESSURE_DIASTOLIC", "mmHg", 79),
+        ],
+    )
+    def test_glucose_and_blood_pressure_are_neither_stored_nor_reported_as_written(
+        self,
+        db: Session,
+        import_service: ImportService,
+        sample_sdk_payload: dict[str, Any],
+        provider: str,
+        record_type: str,
+        unit: str,
+        value: float,
+    ) -> None:
+        """FORK (gate "Blood glucose and pressure: ingestion backstop", 21 Oct 2026): Apple Health,
+        Health Connect and Samsung Health deliver these through the SDK; none is stored."""
+        user = UserFactory()
+        steps = sample_sdk_payload["data"]["records"][0]
+        dropped = {
+            **steps,
+            "id": "99998888-7777-6666-5555-444433332221",
+            "type": record_type,
+            "unit": unit,
+            "value": value,
+        }
+        payload = {**SDK_ENVELOPE, "provider": provider, "data": {"records": [steps, dropped]}}
+
+        response = import_service.import_data_from_request(db, json.dumps(payload), "application/json", str(user.id))
+
+        assert response.types == [SeriesType.steps.value]
+        assert response.records_saved == 1
+        stored = db.execute(
+            select(SeriesTypeDefinition.code)
+            .join(DataPointSeries, DataPointSeries.series_type_definition_id == SeriesTypeDefinition.id)
+            .join(DataSource, DataSource.id == DataPointSeries.data_source_id)
+            .where(DataSource.user_id == user.id)
+        ).scalars()
+        assert sorted(stored) == [SeriesType.steps.value]
 
     def test_insert_update_split_reaches_the_response(
         self,

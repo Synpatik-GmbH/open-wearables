@@ -226,7 +226,8 @@ class DataPointSeriesRepository(
         Returns the number of rows actually written, split into inserted (new)
         vs updated (refreshed in place via ON CONFLICT).
         """
-        # FORK (R-2026-10-23-f): skin temperature is never stored, whoever calls.
+        # FORK (R-2026-10-23-f, glucose/pressure gate 21 Oct 2026): NOT_KEPT_SERIES (temperatures,
+        # blood glucose, blood pressure) is never stored, whoever calls.
         creators = WearableHistoryIngressRepository(db_session).filter_samples(drop_not_kept(creators))
         if not creators:
             return WriteCounts(0, 0)

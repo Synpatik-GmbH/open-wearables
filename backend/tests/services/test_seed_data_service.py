@@ -1,6 +1,7 @@
 """Tests for the seed data generation service."""
 
 from datetime import date
+from unittest.mock import patch
 
 from sqlalchemy.orm import Session
 
@@ -22,6 +23,7 @@ from app.schemas.utils.seed_data import (
     WorkoutConfig,
 )
 from app.services.seed_data import seed_data_service
+from app.services.timeseries_service import timeseries_service
 
 
 class TestSeedDataServiceGenerate:
@@ -194,7 +196,12 @@ class TestContinuousTimeSeries:
         assert 1 <= len(rhr) <= 5, f"expected one RHR per day, got {len(rhr)}"
 
     def test_blood_pressure_samples_are_paired(self, db: Session) -> None:
-        """Every systolic sample must share its recorded_at with a diastolic sample."""
+        """Every systolic sample must share its recorded_at with a diastolic sample.
+
+        FORK (gate "Blood glucose and pressure: ingestion backstop", 21 Oct 2026): blood pressure
+        is never stored, so the pairing is checked on what the seeder hands to the write, and
+        the write keeps none of it.
+        """
         request = SeedDataRequest(
             num_users=1,
             random_seed=7,
@@ -213,12 +220,22 @@ class TestContinuousTimeSeries:
             ),
         )
 
-        seed_data_service.generate(db, request)
+        handed: list = []
+        write = timeseries_service.bulk_create_samples
 
-        sys = _samples_by_series(db, SeriesType.blood_pressure_systolic)
-        dia = _samples_by_series(db, SeriesType.blood_pressure_diastolic)
+        def spy(db_session: Session, samples: list, **kwargs: object) -> object:
+            handed.extend(samples)
+            return write(db_session, samples, **kwargs)
+
+        with patch("app.services.seed_data.service.timeseries_service.bulk_create_samples", side_effect=spy):
+            seed_data_service.generate(db, request)
+
+        sys = [s for s in handed if s.series_type == SeriesType.blood_pressure_systolic]
+        dia = [s for s in handed if s.series_type == SeriesType.blood_pressure_diastolic]
         assert len(sys) == len(dia) > 0
         assert {s.recorded_at for s in sys} == {d.recorded_at for d in dia}
+        assert _samples_by_series(db, SeriesType.blood_pressure_systolic) == []
+        assert _samples_by_series(db, SeriesType.blood_pressure_diastolic) == []
 
     def test_per_user_provider_consistency(self, db: Session) -> None:
         """All samples of a given series type for a user share the same provider."""
