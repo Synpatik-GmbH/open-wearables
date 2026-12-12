@@ -1,10 +1,11 @@
-"""FORK (Calibra rulings R-2026-10-23-f and R-2026-10-26-d): what is never stored.
+"""FORK (Calibra rulings R-2026-10-23-f and R-2026-10-26-d, and the gate "Blood glucose and
+pressure: ingestion backstop", decided 21 Oct 2026): what is never stored.
 
 Skin temperature (DPO point 9: stored without a purpose and close to inferring a woman's cycle)
-and, from every source, body temperature. Every write into ``data_point_series`` drops these
-series, so they are neither kept nor announced by webhook, and every health-score write drops
-the score components that carry them. Environmental temperatures (water, weather, air) are not
-the member's and are kept.
+and, from every source, body temperature, blood glucose and blood pressure. Every write into
+``data_point_series`` drops these series, so they are neither kept nor announced by webhook, and
+every health-score write drops the score components that carry a temperature. Environmental
+temperatures (water, weather, air) are not the member's and are kept.
 """
 
 from collections.abc import Iterable
@@ -12,7 +13,7 @@ from typing import Any, TypeVar
 
 from app.schemas.enums import SeriesType
 
-NOT_KEPT_SERIES: frozenset[SeriesType] = frozenset(
+TEMPERATURE_NOT_KEPT: frozenset[SeriesType] = frozenset(
     {
         SeriesType.skin_temperature,
         SeriesType.skin_temperature_deviation,
@@ -21,6 +22,18 @@ NOT_KEPT_SERIES: frozenset[SeriesType] = frozenset(
         SeriesType.body_temperature,
     }
 )
+
+# Blood glucose and blood pressure, from every source (Apple Health, Health Connect, Samsung Health,
+# the Apple XML import, Garmin, Withings): the 21 Oct 2026 gate keeps neither on this server.
+GLUCOSE_AND_PRESSURE_NOT_KEPT: frozenset[SeriesType] = frozenset(
+    {
+        SeriesType.blood_glucose,
+        SeriesType.blood_pressure_systolic,
+        SeriesType.blood_pressure_diastolic,
+    }
+)
+
+NOT_KEPT_SERIES: frozenset[SeriesType] = TEMPERATURE_NOT_KEPT | GLUCOSE_AND_PRESSURE_NOT_KEPT
 
 # Score components that carry a temperature: WHOOP recovery's skin temperature, and Oura
 # readiness's body-temperature contributor.

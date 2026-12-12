@@ -43,6 +43,8 @@ This guide gives an overview of data type support across the integrated wearable
 
 <Warning>
 **This deployment does not store skin or body temperature.** `body_temperature`, `skin_temperature`, `skin_temperature_deviation`, `skin_temperature_trend_deviation` and `garmin_skin_temperature` are dropped at ingestion from every provider, held values have been deleted, and no webhook is emitted for them; provider score components carrying a temperature (WHOOP recovery `skin_temp_celsius`, Oura readiness `body_temperature`) are not stored either. They are therefore left out of the coverage below and of `GET /v1/meta/coverage`, even where a provider sends them. Environmental temperatures (water, weather, air) are unaffected.
+
+**Nor does it store blood glucose or blood pressure.** `blood_glucose`, `blood_pressure_systolic` and `blood_pressure_diastolic` are dropped at ingestion from every provider (Apple Health, Health Connect, Samsung Health, Garmin, Withings) and no webhook is emitted for them, so they are left out of the coverage below and of `GET /v1/meta/coverage` too.
 </Warning>
 
 {/* GENERATED:COVERAGE:START */}
@@ -67,9 +69,6 @@ This guide gives an overview of data type support across the integrated wearable
 | Metric | Unit | Apple | Fitbit | Garmin | Google Health | Health Connect | Oura | Polar | Samsung | Sensorbio | Strava | Suunto | Ultrahuman | Whoop | Withings |
 |------|------|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|:----:|
 | `blood_alcohol_content` | mg_dl | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| `blood_glucose` | mg_dl | ✅ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
-| `blood_pressure_diastolic` | mmHg | ✅ | ❌ | ✅ | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
-| `blood_pressure_systolic` | mmHg | ✅ | ❌ | ✅ | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
 | `breathing_disturbance_index` | score | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `forced_expiratory_volume_1` | liters | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | `forced_vital_capacity` | liters | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -423,12 +422,12 @@ Key differences and limitations to be aware of when working with each provider:
 
   **Integration Method:** Push-based via Android SDK (no OAuth)
 
-  - 25+ Health Connect record types mapped to unified series: heart rate, resting HR, HRV, SpO2, blood pressure, respiratory rate, body measurements, steps, calories, and distance
+  - 25+ Health Connect record types mapped to unified series: heart rate, resting HR, HRV, SpO2, blood pressure (not stored), respiratory rate, body measurements, steps, calories, and distance
   - Full sleep processing with stages (deep, light, REM, awake), duration, time in bed, efficiency score, and stage timestamps
   - Workout sessions carry duration, type and start/end times, plus whatever aggregates the payload's `statistics` supply (energy, heart rate, distance); workout field coverage is declared from the shared SDK field sets, so a session does not necessarily populate every field listed for it above
   - HRV is measured as RMSSD; SDNN is not available
   - Body fat percentage arrives already in percent
-  - Blood glucose arrives in mmol/L; values are stored as received until unit conversion ships
+  - Blood glucose arrives in mmol/L and is not stored by this deployment
   - Health Connect basal metabolic rate is a kcal/day rate stored into the kcal `basal_energy` series
   - All Health Connect distance is stored as `distance_walking_running` regardless of activity type
   - No health scores; GPS routes and in-workout sample streams are accepted by the SDK payload but not yet processed

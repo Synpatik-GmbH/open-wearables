@@ -211,7 +211,7 @@ Fired once when a complete session is saved or merged.
 ### Timeseries Events
 
 <Warning>
-This deployment does not store skin or body temperature, so no event carries them: `body_temperature.created` and the `series.body_temperature.created`, `series.skin_temperature.created`, `series.skin_temperature_deviation.created`, `series.skin_temperature_trend_deviation.created` and `series.garmin_skin_temperature.created` events are never emitted.
+This deployment does not store skin or body temperature, so no event carries them: `body_temperature.created` and the `series.body_temperature.created`, `series.skin_temperature.created`, `series.skin_temperature_deviation.created`, `series.skin_temperature_trend_deviation.created` and `series.garmin_skin_temperature.created` events are never emitted. Blood glucose and blood pressure are not stored either: `blood_pressure.created` and the `series.blood_glucose.created`, `series.blood_pressure_systolic.created` and `series.blood_pressure_diastolic.created` events are never emitted, and `blood_glucose.created` carries only `blood_alcohol_content` and `insulin_delivery`.
 </Warning>
 
 Fired per ingestion batch — one event per distinct `(user, provider, series_type)` combination in a sync run. Each event carries the full `samples` array, so consumers can store data directly from the webhook without issuing follow-up API calls.
@@ -226,8 +226,8 @@ Fired per ingestion batch — one event per distinct `(user, provider, series_ty
 | `respiratory_rate.created` | `respiratory_rate`, `sleeping_breathing_disturbances` |
 | `body_temperature.created` | Not emitted by this deployment: `body_temperature`, `skin_temperature` and `skin_temperature_deviation` are not stored |
 | `stress.created` | `garmin_stress_level`, `electrodermal_activity` |
-| `blood_glucose.created` | `blood_glucose`, `blood_alcohol_content`, `insulin_delivery` |
-| `blood_pressure.created` | `blood_pressure_systolic`, `blood_pressure_diastolic` |
+| `blood_glucose.created` | `blood_alcohol_content`, `insulin_delivery` (`blood_glucose` is not stored by this deployment) |
+| `blood_pressure.created` | Not emitted by this deployment: `blood_pressure_systolic` and `blood_pressure_diastolic` are not stored |
 | `body_composition.created` | `weight`, `body_fat_percentage`, `body_mass_index`, `lean_body_mass`, … |
 | `fitness_metrics.created` | `vo2_max`, `cardiovascular_age`, `garmin_fitness_age` |
 | `recovery_score.created` | `recovery_score`, `garmin_body_battery` |

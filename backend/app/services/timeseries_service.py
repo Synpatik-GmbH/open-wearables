@@ -125,7 +125,8 @@ class TimeSeriesService(
         super().__init__(crud_model=DataPointSeriesRepository, model=DataPointSeries, log=log)
 
     def create(self, db_session: DbSession, creator: TimeSeriesSampleCreate) -> DataPointSeries | None:  # ty:ignore[invalid-method-override]
-        """FORK (R-2026-10-23-f): None, not an error, for a sample of a series never stored."""
+        """FORK (R-2026-10-23-f, glucose/pressure gate 21 Oct 2026): None, not an error, for a sample of a
+        series never stored."""
         return self.crud.create(db_session, creator)
 
     def bulk_create_samples(
@@ -147,7 +148,8 @@ class TimeSeriesService(
         batch then holds one batch at a time however slow the send is (Codex on #43); every other
         caller keeps the thread.
         """
-        # FORK (R-2026-10-23-f): skin temperature is neither stored nor announced.
+        # FORK (R-2026-10-23-f, glucose/pressure gate 21 Oct 2026): NOT_KEPT_SERIES is neither
+        # stored nor announced.
         samples = WearableHistoryIngressRepository(db_session).filter_samples(drop_not_kept(samples))
         counts = self.crud.bulk_create(db_session, samples)
         written = getattr(counts, "written_ids", None)

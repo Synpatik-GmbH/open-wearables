@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.routes.v1.meta import _build_coverage
-from app.constants.series_types.not_kept import NOT_KEPT_SERIES
+from app.constants.series_types.not_kept import NOT_KEPT_SERIES, TEMPERATURE_NOT_KEPT
 from app.models import DataPointSeries, DataSource, HealthScore, SeriesTypeDefinition
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.repositories.health_score_repository import HealthScoreRepository
@@ -86,7 +86,8 @@ def emitted() -> Iterator[list[dict]]:
 
 
 def test_the_not_kept_set_is_every_temperature_series_but_the_environments() -> None:
-    assert frozenset(SKIN) == NOT_KEPT_SERIES
+    assert frozenset(SKIN) == TEMPERATURE_NOT_KEPT
+    assert TEMPERATURE_NOT_KEPT <= NOT_KEPT_SERIES
     assert {s for s in SeriesType if "temp" in s.value} == set(SKIN) | set(ENVIRONMENT)
 
 
