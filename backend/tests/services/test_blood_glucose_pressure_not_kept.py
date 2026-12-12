@@ -9,7 +9,9 @@ its webhooks. A batch that also carries other series keeps the rest.
 The tests below hold the set, the two repository writes and the service, then drive each real
 producer of these series end to end (Apple Health, Health Connect and Samsung through the SDK
 import in ``tests/integrations/test_sdk_import.py``; the Apple XML import, Garmin and Withings
-here), and finally check that nothing else in ``app/`` writes the table.
+here), and finally scan ``app/`` for other writers of the table. The scan fails on the listed
+write shapes; a writer built another way (e.g. a name assembled at run time) is not caught — the
+upgrade checklist re-reads the writers by hand.
 """
 
 import re
@@ -189,29 +191,72 @@ def test_the_coverage_endpoint_offers_no_glucose_or_pressure() -> None:
 
 APP = Path(__file__).resolve().parents[2] / "app"
 REPOSITORY = APP / "repositories" / "data_point_series_repository.py"
-# Every shape in which code could write a row into the series table other than through the
-# repository's two filtered methods. A shape that only reads (a query, the model's column types,
-# the filtered repository itself) must not match.
+# The write shapes the guard recognises: ways code could write a row into the series table other
+# than through the repository's two filtered methods. A shape that only reads (a query, the
+# model's column types, the filtered repository itself) must not match. The guard fails on the
+# listed write shapes; a writer built another way (e.g. a name assembled at run time) is not
+# caught, so the FORK-DELTA upgrade checklist re-reads the writers by hand.
+
+# SQL text: INSERT / COPY / UPDATE / MERGE into the table, schema-qualified or quoted or not.
+# Not data_point_series_staging or _archive.
+SQL_TEXT_WRITE = re.compile(
+    r"\b(?:insert\s+into|copy|update|merge\s+into)\s+(?:\"?\w+\"?\.)?\"?data_point_series\b(?!_)",
+    re.IGNORECASE,
+)
 WRITES = [
-    # SQL text: INSERT / COPY / UPDATE / MERGE into the table, schema-qualified or quoted or not.
-    # Not data_point_series_staging or _archive.
-    re.compile(
-        r"\b(?:insert\s+into|copy|update|merge\s+into)\s+(?:\"?\w+\"?\.)?\"?data_point_series\b(?!_)",
-        re.IGNORECASE,
-    ),
-    # SQLAlchemy Core: insert(DataPointSeries...), update(...), and any use of the Table object
-    # other than reading its columns (DataPointSeries.__table__.insert(), insert(...__table__)).
-    re.compile(r"\b(?:insert|update|merge)\(\s*DataPointSeries\b"),
+    SQL_TEXT_WRITE,
+    # SQLAlchemy Core: insert / update / merge of the model, under any prefix (pg_insert,
+    # sa_insert), and any use of the Table object other than reading its columns
+    # (DataPointSeries.__table__.insert(), insert(DataPointSeries.__table__)).
+    re.compile(r"(?<![A-Za-z])\w*(?:insert|update|merge)\(\s*DataPointSeries\b"),
     re.compile(r"\bDataPointSeries\.__table__(?!\.c\b)"),
     # The ORM: constructing the model (session.add(DataPointSeries(...)), DataPointSeries(**row)).
     re.compile(r"\bDataPointSeries\("),
     # Bulk ORM writes, whatever they are handed.
     re.compile(r"\bbulk_(?:insert|save|update)_(?:mappings|objects)\("),
-    # A repository over the model other than the filtered one: the base CrudRepository.create
-    # does not filter. Also a second subclass of CrudRepository[DataPointSeries, ...].
-    re.compile(r"\b(?!DataPointSeriesRepository\b)\w*Repository\(\s*DataPointSeries\b"),
+    # A repository over the model other than the filtered one, positional or by keyword: the base
+    # CrudRepository.create does not filter. Also a second subclass of CrudRepository[DataPointSeries, ...].
+    re.compile(r"\b(?!DataPointSeriesRepository\b)\w*Repository\(\s*(?:model\s*=\s*)?DataPointSeries\b"),
     re.compile(r"\bCrudRepository\[\s*DataPointSeries\b"),
 ]
+# `model=DataPointSeries` handed to anything but the filtered repository: AppService builds
+# `crud_model(model)`, so `crud_model=CrudRepository, model=DataPointSeries` is an unfiltered writer.
+MODEL_KEYWORD = re.compile(r"(?<![\w.])model\s*=\s*DataPointSeries\b")
+FILTERED_CALL = re.compile(r"\bDataPointSeriesRepository\s*\(|\bcrud_model\s*=\s*DataPointSeriesRepository\b")
+
+
+def _enclosing_call(text: str, at: int) -> str:
+    """The text of the call whose parentheses hold position ``at``, callee name included."""
+    depth, open_at = 0, None
+    for i in range(at - 1, -1, -1):
+        if text[i] == ")":
+            depth += 1
+        elif text[i] == "(":
+            if depth == 0:
+                open_at = i
+                break
+            depth -= 1
+    if open_at is None:
+        return text[at:]
+    depth, close_at = 0, len(text)
+    for i in range(open_at, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                close_at = i + 1
+                break
+    callee = re.search(r"[\w.]*\s*$", text[:open_at])
+    return text[callee.start() if callee else open_at : close_at]
+
+
+def writes(text: str) -> bool:
+    """True when ``text`` holds one of the write shapes listed above."""
+    if any(pattern.search(text) for pattern in WRITES):
+        return True
+    return any(not FILTERED_CALL.search(_enclosing_call(text, m.start())) for m in MODEL_KEYWORD.finditer(text))
+
 
 WRITE_SHAPES = [
     'db.execute(text("INSERT INTO data_point_series (id) VALUES (:id)"))',
@@ -221,6 +266,8 @@ WRITE_SHAPES = [
     'cursor.copy("COPY data_point_series (id) FROM STDIN")',
     'db.execute(text("UPDATE data_point_series SET value = 1"))',
     "db.execute(insert(DataPointSeries).values(rows))",
+    "db.execute(pg_insert(DataPointSeries).values(rows))",
+    "db.execute(sa_update(DataPointSeries).values(value=1))",
     "db.execute(insert(DataPointSeries.__table__).values(rows))",
     "db.execute(DataPointSeries.__table__.insert().values(rows))",
     "db.execute(update(DataPointSeries).values(value=1))",
@@ -228,45 +275,56 @@ WRITE_SHAPES = [
     "db.bulk_insert_mappings(DataPointSeries, rows)",
     "db.bulk_save_objects(objects)",
     "CrudRepository(DataPointSeries).create(db, sample)",
+    "CrudRepository(model=DataPointSeries).create(db, sample)",
     "repo = SomeOtherRepository(DataPointSeries)",
     "class Raw(CrudRepository[DataPointSeries, A, B]):",
+    "super().__init__(crud_model=CrudRepository, model=DataPointSeries, log=log)",
+    "super().__init__(model=DataPointSeries, crud_model=CrudRepository, log=log)",
+    "RawService(crud_model=SomeRepository, model=DataPointSeries, log=log)",
 ]
 
 READ_SHAPES = [
     "self.data_point_repo = DataPointSeriesRepository(DataPointSeries)",
+    "repo = DataPointSeriesRepository(model=DataPointSeries)",
+    "super().__init__(crud_model=DataPointSeriesRepository, model=DataPointSeries, log=log)",
+    "super().__init__(model=DataPointSeries, log=log, crud_model=DataPointSeriesRepository)",
     "model_columns = DataPointSeries.__table__.c",
     "select(DataPointSeries.value).where(DataPointSeries.recorded_at >= start)",
     "db.query(DataPointSeries).filter(DataPointSeries.data_source_id == source_id)",
     'cursor.execute("TRUNCATE data_point_series_staging")',
     "stmt = insert(DataPointSeriesArchive).values(chunk)",
+    "stmt = pg_insert(DataPointSeriesArchive).values(chunk)",
+    "stmt = upsert_model(DataPointSeries)",
     'if row.relname == "data_point_series":',
     "Recovery is stored as DataPointSeries (no external_id index), so",
     'text("SELECT value FROM data_point_series WHERE id = :id")',
+    "self.crud_model = model",
 ]
 
 
 @pytest.mark.parametrize("shape", WRITE_SHAPES)
 def test_every_write_shape_is_caught(shape: str) -> None:
-    assert any(pattern.search(shape) for pattern in WRITES), shape
+    assert writes(shape), shape
 
 
 @pytest.mark.parametrize("shape", READ_SHAPES)
 def test_a_read_or_the_filtered_repository_is_not_flagged(shape: str) -> None:
-    assert not any(pattern.search(shape) for pattern in WRITES), shape
+    assert not writes(shape), shape
 
 
 def test_nothing_but_the_repository_writes_the_series_table() -> None:
-    """The backstop is only a backstop if every write goes through the repository's two methods."""
+    """Fails on the listed write shapes (``WRITES``, ``MODEL_KEYWORD``) anywhere in ``app/`` but the
+    filtered repository. A writer built another way (e.g. a name assembled at run time) is not
+    caught: the FORK-DELTA upgrade checklist re-reads the writers by hand."""
     writers = sorted(
         str(path.relative_to(APP))
         for path in APP.rglob("*.py")
-        if path != APP / "models" / "data_point_series.py"
-        and any(pattern.search(path.read_text()) for pattern in WRITES)
+        if path != APP / "models" / "data_point_series.py" and writes(path.read_text())
     )
     assert writers == ["repositories/data_point_series_repository.py"]
     # ...and inside it, only `create` (one model) and `bulk_create` (the merge) write.
     source = REPOSITORY.read_text()
-    assert len(WRITES[0].findall(source)) == 1
+    assert len(SQL_TEXT_WRITE.findall(source)) == 1
     assert source.count("self._insert_data_points(") == 1
     assert source.count("self.model(**creation_data)") == 1
 
