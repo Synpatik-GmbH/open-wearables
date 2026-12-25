@@ -18,6 +18,7 @@ from app.database import DbSession
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.providers.withings import WithingsMeasure
 from app.services.providers.api_client import make_authenticated_request
+from app.services.providers.failed_fetches import counts_failed_fetches
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.utils.structured_logging import log_structured
 
@@ -64,6 +65,7 @@ def scale_measure(measure: WithingsMeasure) -> Decimal:
     return Decimal(measure.value) * (Decimal(10) ** measure.unit)
 
 
+@counts_failed_fetches
 def withings_request(
     *,
     db: DbSession,
@@ -116,6 +118,7 @@ class PaginatedResult:
     envelope: dict[str, Any]
 
 
+@counts_failed_fetches
 def paginate(
     *,
     db: DbSession,

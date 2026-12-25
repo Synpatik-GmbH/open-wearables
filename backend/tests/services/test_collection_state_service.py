@@ -74,7 +74,7 @@ class TestMark:
         CollectionCatchUpFactory(user_connection_id=connection.id, from_at=NOW, version=4)
         read = collection_state_service.catch_up_mark(db, connection.id)
         assert read is not None
-        collection_state_service.mark_refused_connect_pull(db, connection.id, NOW, 5)
+        collection_state_service.mark_refused_history(db, connection.id, NOW, 5)
         collection_state_service.clear_mark(db, connection.id, read)
         db.expire_all()
         assert db.get(CollectionCatchUp, connection.id).version == 5

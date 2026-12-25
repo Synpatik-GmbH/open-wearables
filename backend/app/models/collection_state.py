@@ -32,7 +32,9 @@ class CollectionCatchUp(BaseDbModel):
 
     ``version`` is the version of the state that set the mark last. A pull that succeeds deletes
     the mark only if that is still the version it read before it began, so a pause that starts
-    during the pull keeps its mark. Deleted with the connection, which is deleted with the user.
+    during the pull keeps its mark. After a pull that was not complete the mark is used again from
+    ``retry_at`` on, and after the last of a fixed number of ``attempts`` not any more (see
+    ``CollectionStateService``). Deleted with the connection, which is deleted with the user.
     """
 
     __tablename__ = "collection_catch_up"
@@ -42,3 +44,5 @@ class CollectionCatchUp(BaseDbModel):
     )
     from_at: Mapped[datetime]
     version: Mapped[int] = mapped_column(BigInteger)
+    attempts: Mapped[int] = mapped_column(server_default="0")
+    retry_at: Mapped[datetime | None]

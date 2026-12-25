@@ -10,7 +10,7 @@ from datetime import datetime
 from logging import getLogger
 from uuid import UUID
 
-from sqlalchemy import BigInteger, Connection, Row, Select, delete, func, literal, select
+from sqlalchemy import BigInteger, Connection, Row, Select, delete, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -45,6 +45,8 @@ class CollectionSnapshot:
 class CatchUpMark:
     from_at: datetime
     version: int
+    attempts: int = 0
+    retry_at: datetime | None = None
 
 
 class CollectionStateRepository:
@@ -156,7 +158,7 @@ class CollectionStateRepository:
 
     @staticmethod
     def _mark(db: Session, connections: Select) -> None:
-        """Set marks; one that exists keeps its earlier start and takes the later version."""
+        """Set marks; one that exists keeps its earlier start, takes the later version and starts counting anew."""
         statement = insert(CollectionCatchUp).from_select(["user_connection_id", "from_at", "version"], connections)
         db.execute(
             statement.on_conflict_do_update(
@@ -164,17 +166,30 @@ class CollectionStateRepository:
                 set_={
                     "from_at": func.least(CollectionCatchUp.from_at, statement.excluded.from_at),
                     "version": func.greatest(CollectionCatchUp.version, statement.excluded.version),
+                    "attempts": 0,
+                    "retry_at": None,
                 },
             )
         )
 
     def get_mark(self, connection: Connection, connection_id: UUID) -> CatchUpMark | None:
         row = connection.execute(
-            select(CollectionCatchUp.from_at, CollectionCatchUp.version).where(
-                CollectionCatchUp.user_connection_id == connection_id
-            )
+            select(
+                CollectionCatchUp.from_at,
+                CollectionCatchUp.version,
+                CollectionCatchUp.attempts,
+                CollectionCatchUp.retry_at,
+            ).where(CollectionCatchUp.user_connection_id == connection_id)
         ).one_or_none()
-        return CatchUpMark(from_at=row.from_at, version=row.version) if row is not None else None
+        return CatchUpMark(**row._mapping) if row is not None else None
+
+    def count_attempt(self, db: Session, connection_id: UUID, mark: CatchUpMark, retry_at: datetime) -> None:
+        """One more pull starts from ``mark``. A mark that a later pause has set again is left alone."""
+        db.execute(
+            update(CollectionCatchUp)
+            .where(CollectionCatchUp.user_connection_id == connection_id, CollectionCatchUp.version == mark.version)
+            .values(attempts=mark.attempts + 1, retry_at=retry_at)
+        )
 
     def delete_mark(self, db: Session, connection_id: UUID, version: int) -> None:
         """Delete the mark unless a later pause has set it again since ``version`` was read."""

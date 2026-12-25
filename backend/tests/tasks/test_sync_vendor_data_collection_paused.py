@@ -1,21 +1,32 @@
 """The pull while collection is paused for a user, and the first pulls after the pause."""
 
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import MagicMock, patch
+from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi import HTTPException
+from freezegun import freeze_time
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
 from app.models import CollectionCatchUp, User, UserConnection
+from app.repositories import UserConnectionRepository
 from app.services.collection_state_service import collection_state_service
+from app.services.providers.api_client import make_authenticated_request
 from app.services.providers.base_strategy import ProviderCapabilities
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.failed_fetches import counts_failed_fetches, failed_fetches
+from app.services.providers.withings.handlers.rpc_client import paginate, withings_request
 from app.utils.collection_limits import CollectionLimits
 from tests.factories import CollectionCatchUpFactory, CollectionStateFactory, UserConnectionFactory, UserFactory
 
+RPC = "app.services.providers.withings.handlers.rpc_client"
 MODULE = "app.integrations.celery.tasks.sync_vendor_data_task"
 NOW = datetime.now(UTC).replace(microsecond=0)
 CURSOR = NOW - timedelta(hours=1)
@@ -103,11 +114,10 @@ class TestWhilePaused:
         [
             {"start_date": "2026-12-01T00:00:00+00:00"},
             {"is_historical": True},
-            {"start_date": "2026-12-01T00:00:00+00:00", "is_historical": True},
             {"start_date": "2026-12-01T00:00:00+00:00", "ignore_pull_interval": True},
         ],
     )
-    def test_a_queued_pull_of_any_kind_is_refused_and_only_the_one_at_connect_leaves_a_mark(
+    def test_a_queued_pull_of_any_kind_is_refused_and_leaves_no_mark_without_a_historical_start(
         self, db: Session, strategy: MagicMock, connection: UserConnection, asked: dict
     ) -> None:
         CollectionStateFactory(user=_user(db, connection), paused=True)
@@ -116,9 +126,16 @@ class TestWhilePaused:
         strategy.data_247.load_and_save_all.assert_not_called()
         assert _mark(db, connection) is None
 
+    @pytest.mark.parametrize("at_connect", [True, False])
     @pytest.mark.parametrize(("marked", "kept"), [(None, 90), (95, 95), (10, 90)])
-    def test_the_refused_pull_at_connect_leaves_its_start(
-        self, db: Session, strategy: MagicMock, connection: UserConnection, marked: int | None, kept: int
+    def test_a_refused_historical_pull_leaves_its_start(
+        self,
+        db: Session,
+        strategy: MagicMock,
+        connection: UserConnection,
+        marked: int | None,
+        kept: int,
+        at_connect: bool,
     ) -> None:
         CollectionStateFactory(user=_user(db, connection), paused=True, version=8)
         if marked:
@@ -128,7 +145,7 @@ class TestWhilePaused:
             start_date=ago(days=90).isoformat(),
             end_date=NOW.isoformat(),
             is_historical=True,
-            ignore_pull_interval=True,
+            ignore_pull_interval=at_connect,
         )
         strategy.data_247.load_and_save_all.assert_not_called()
         assert _mark(db, connection) == (ago(days=kept), 8)
@@ -277,7 +294,7 @@ class TestAfterThePause:
         marked(ago(days=12))
 
         def pause(*_: object, **__: object) -> dict:
-            collection_state_service.mark_refused_connect_pull(db, connection.id, NOW, 10)
+            collection_state_service.mark_refused_history(db, connection.id, NOW, 10)
             return {}
 
         strategy.data_247.load_and_save_all.side_effect = pause
@@ -288,7 +305,7 @@ class TestAfterThePause:
         self, db: Session, strategy: MagicMock, connection: UserConnection
     ) -> None:
         def pause(*_: object, **__: object) -> dict:
-            collection_state_service.mark_refused_connect_pull(db, connection.id, NOW, 10)
+            collection_state_service.mark_refused_history(db, connection.id, NOW, 10)
             return {}
 
         strategy.data_247.load_and_save_all.side_effect = pause
@@ -311,6 +328,136 @@ class TestAfterThePause:
         with patch.object(collection_state_service.repo, "get", side_effect=RuntimeError):
             sync_vendor_data(str(connection.user_id))
         assert _started(strategy) == CollectionLimits.at(NOW, None).start
+
+
+class TestAnIncompletePull:
+    """Most providers log a failed request and return what they have, without saying so."""
+
+    @pytest.fixture(autouse=True)
+    def mark(self, db: Session, connection: UserConnection) -> None:
+        CollectionStateFactory(user=_user(db, connection), version=9)
+        CollectionCatchUpFactory(user_connection_id=connection.id, from_at=ago(days=12), version=4)
+
+    @staticmethod
+    def _swallows(error: Exception) -> Callable[..., Any]:
+        @counts_failed_fetches
+        def fetch() -> None:
+            raise error
+
+        def load(*_: object, **__: object) -> Any:
+            with suppress(type(error)):
+                fetch()
+            return {}
+
+        return load
+
+    @pytest.mark.parametrize("where", ["workouts", "data_247"])
+    @pytest.mark.parametrize("error", [HTTPException(500), HTTPException(429), ConnectionError()], ids=str)
+    def test_a_swallowed_failure_keeps_the_mark_and_moves_the_cursor_as_ever(
+        self, db: Session, strategy: MagicMock, connection: UserConnection, where: str, error: Exception
+    ) -> None:
+        load = strategy.workouts.load_data if where == "workouts" else strategy.data_247.load_and_save_all
+        load.side_effect = self._swallows(error)
+        sync_vendor_data(str(connection.user_id))
+        assert _mark(db, connection) == (ago(days=12), 4)
+        assert _cursor(db, connection) > CURSOR
+
+    @pytest.mark.parametrize(
+        "result",
+        [{"sleep_partial": 1}, {"recovery_partial": 1}, {"cycles_partial": 1}, {"failed_days": 2}, {"errors": ["x"]}],
+        ids=str,
+    )
+    def test_a_gap_the_provider_reports_keeps_the_mark(
+        self, db: Session, strategy: MagicMock, connection: UserConnection, result: dict
+    ) -> None:
+        strategy.data_247.load_and_save_all.return_value = {"sleep": 3}
+        with patch(f"{MODULE}._NON_COUNT_RESULT_KEYS", frozenset({*result})):
+            strategy.data_247.load_and_save_all.return_value |= result
+            sync_vendor_data(str(connection.user_id))
+        assert _mark(db, connection) == (ago(days=12), 4)
+
+    @pytest.mark.parametrize("result", [{"sleep": 0}, {"failed_days": 0, "sleep_partial": 0}], ids=str)
+    def test_nothing_new_and_no_data_for_a_day_are_complete(
+        self, db: Session, strategy: MagicMock, connection: UserConnection, result: dict
+    ) -> None:
+        strategy.workouts.load_data.side_effect = self._swallows(HTTPException(404))
+        strategy.data_247.load_and_save_all.return_value = result
+        sync_vendor_data(str(connection.user_id))
+        assert _mark(db, connection) is None
+
+    def test_the_attempts_are_spaced_and_end(
+        self, db: Session, strategy: MagicMock, connection: UserConnection
+    ) -> None:
+        """A failure that never goes away costs eight long pulls, not one at every tick."""
+        strategy.data_247.load_and_save_all.side_effect = self._swallows(HTTPException(500))
+        long_pulls = []
+        with freeze_time(NOW, ignore=["botocore"]) as clock:
+            for quarter in range(5 * 24 * 4):
+                sync_vendor_data(str(connection.user_id))
+                if _started(strategy) == ago(days=12):
+                    long_pulls.append(quarter / 4)
+                clock.tick(timedelta(minutes=15))
+        assert long_pulls == [0, 1, 3, 7, 15, 31, 55, 79]
+        assert _mark(db, connection) is None
+
+    def test_a_later_complete_attempt_ends_it(
+        self, db: Session, strategy: MagicMock, connection: UserConnection
+    ) -> None:
+        load = strategy.data_247.load_and_save_all
+        load.side_effect = self._swallows(HTTPException(500))
+        sync_vendor_data(str(connection.user_id))
+        load.side_effect = None
+        # Before the next attempt is due, a complete pull from the cursor says nothing about the gap.
+        sync_vendor_data(str(connection.user_id))
+        assert _started(strategy) > CURSOR
+        assert _mark(db, connection) == (ago(days=12), 4)
+        with freeze_time(datetime.now(UTC) + timedelta(hours=1, minutes=1)):
+            sync_vendor_data(str(connection.user_id))
+        assert _started(strategy) == ago(days=12)
+        assert _mark(db, connection) is None
+
+    def test_a_new_pause_starts_the_count_anew(
+        self, db: Session, strategy: MagicMock, connection: UserConnection
+    ) -> None:
+        strategy.data_247.load_and_save_all.side_effect = self._swallows(HTTPException(500))
+        sync_vendor_data(str(connection.user_id))
+        collection_state_service.mark_refused_history(db, connection.id, ago(days=2), 10)
+        sync_vendor_data(str(connection.user_id))
+        assert _started(strategy) == ago(days=12)
+
+    def test_a_pull_the_provider_is_not_ready_for_spends_no_attempt(
+        self, db: Session, strategy: MagicMock, connection: UserConnection
+    ) -> None:
+        strategy.prepare_pull.return_value = "not_registered"
+        sync_vendor_data(str(connection.user_id))
+        strategy.prepare_pull.return_value = None
+        sync_vendor_data(str(connection.user_id))
+        assert _started(strategy) == ago(days=12)
+
+
+@pytest.mark.parametrize(("status_code", "counted"), [(500, 1), (404, 0), (200, 0)])
+def test_every_provider_request_is_counted_when_it_fails(
+    db: Session, connection: UserConnection, status_code: int, counted: int
+) -> None:
+    before = failed_fetches()
+    answer = httpx.Response(status_code, json={}, request=httpx.Request("GET", "https://provider.test"))
+    with patch.object(httpx.Client, "request", return_value=answer), suppress(HTTPException):
+        make_authenticated_request(
+            db, connection.user_id, UserConnectionRepository(), MagicMock(), "https://provider.test", "oura", "/x"
+        )
+    assert failed_fetches() - before == counted
+
+
+@pytest.mark.parametrize("call", ["request", "paginate"])
+def test_a_withings_error_inside_a_200_is_counted(call: str) -> None:
+    before = failed_fetches()
+    common = {"db": MagicMock(), "user_id": uuid4(), "connection_repo": MagicMock(), "oauth": MagicMock()}
+    asked = common | {"service_path": "/v2/sleep", "action": "get", "params": {}}
+    # The page that says there is more without saying where is an error too.
+    answer = {"status": 503} if call == "request" else {"status": 0, "body": {"series": [], "more": True}}
+    with patch(f"{RPC}.make_authenticated_request", return_value=answer), pytest.raises(HTTPException):
+        withings_request(**asked) if call == "request" else paginate(**asked, list_key="series")
+    assert failed_fetches() > before
 
 
 def test_only_polar_pulls_windows_of_its_own() -> None:

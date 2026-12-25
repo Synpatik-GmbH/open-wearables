@@ -23,6 +23,7 @@ from app.schemas.sync_status import (
 )
 from app.services.collection_state_service import COLLECTION_PAUSED, collection_state_service
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.failed_fetches import failed_fetches
 from app.services.sync_coordination import (
     bind_primary_lease,
     clear_primary_lease,
@@ -53,6 +54,14 @@ logger = getLogger(__name__)
 # Keys of load_and_save_all results that are not record counts, so they are not data
 # types either. Whoop reports a partial sleep fetch this way.
 _NON_COUNT_RESULT_KEYS = frozenset({"sleep_partial"})
+
+
+def _reports_a_gap(results: dict[str, Any]) -> bool:
+    """FORK: whether ``load_and_save_all`` says itself that something is missing from what it saved."""
+    return any(
+        bool(value) and (key.endswith("_partial") or key in ("failed_days", "errors")) for key, value in results.items()
+    )
+
 
 # FORK (2.96.6.1, spec R1): what a pull skipped by the provider's call budget reports.
 PULL_INTERVAL_SKIP = "pull_interval"
@@ -244,10 +253,10 @@ def sync_vendor_data(
                         task="sync_vendor_data",
                         user_id=user_id,
                     )
-                    # The pull at connect runs once (only it ignores the interval), so what it
-                    # would have asked for is remembered for the first pull after the pause.
-                    if is_historical and ignore_pull_interval and start_date:
-                        collection_state_service.mark_refused_connect_pull(
+                    # Nobody asks for history a second time, so what this pull would have asked for
+                    # is remembered for the first pull after the pause.
+                    if is_historical and start_date:
+                        collection_state_service.mark_refused_history(
                             db, connection.id, _parse_start(start_date), collection.version
                         )
                     result.providers_synced[provider_name] = ProviderSyncResult(
@@ -503,6 +512,12 @@ def sync_vendor_data(
                     # fail the same way (Polar's 429). Nothing more is asked for.
                     stopped: str | None = None
 
+                    # FORK: what the pull from a mark must not miss. Counted before the first request.
+                    failed_before = failed_fetches()
+                    reported_gap = False
+                    if catch_up is not None and not_ready is None:
+                        collection_state_service.count_catch_up(db, connection.id, catch_up)
+
                     # Sync workouts
                     if strategy.workouts and not_ready is None:
                         params = build_sync_params(effective_start, end_date)
@@ -604,6 +619,7 @@ def sync_vendor_data(
                                         for k, v in results_247.items()
                                     },
                                 }
+                                reported_gap = _reports_a_gap(results_247)
                                 for _task, _count in results_247.items():
                                     # Some providers put flags in the same dict as counts.
                                     if _task in _NON_COUNT_RESULT_KEYS:
@@ -692,7 +708,9 @@ def sync_vendor_data(
                     if not is_historical:
                         if not any(o.status == SyncStatus.FAILED for o in data_type_outcomes):
                             user_connection_repo.update_last_synced_at(db, connection)
-                            if catch_up is not None:
+                            # Most providers log a request that failed and go on, so no outcome is
+                            # FAILED. The cursor moves as ever; the mark stays for another attempt.
+                            if catch_up is not None and failed_fetches() == failed_before and not reported_gap:
                                 collection_state_service.clear_mark(db, connection.id, catch_up)
                         elif (
                             held := cursor_after_failed_pull(
