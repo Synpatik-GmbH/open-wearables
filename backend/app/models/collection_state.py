@@ -5,6 +5,7 @@ from sqlalchemy import BigInteger, ForeignKey
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import BaseDbModel
+from app.mappings import FKUser
 
 
 class CollectionState(BaseDbModel):
@@ -19,7 +20,7 @@ class CollectionState(BaseDbModel):
 
     __tablename__ = "collection_state"
 
-    user_id: Mapped[UUID] = mapped_column(ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[FKUser] = mapped_column(primary_key=True)
     version: Mapped[int] = mapped_column(BigInteger)
     paused_from: Mapped[datetime | None]
     paused_until: Mapped[datetime | None]

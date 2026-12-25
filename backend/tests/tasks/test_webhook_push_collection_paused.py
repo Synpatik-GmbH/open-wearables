@@ -5,6 +5,7 @@ ended, so that "nothing happened" cannot pass because the message was malformed.
 """
 
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 from uuid import UUID
@@ -21,13 +22,21 @@ from app.schemas.auth import ConnectionStatus
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.google_health.webhook_handler import GoogleWebhookHandler
 from tests.factories import CollectionStateFactory, UserConnectionFactory, UserFactory
-from tests.providers.garmin.test_garmin_push_without_active_connection import ACTIVITY, GARMIN_USER, HRV
+from tests.providers.garmin.test_garmin_push_without_active_connection import ACTIVITY as OLD_ACTIVITY
+from tests.providers.garmin.test_garmin_push_without_active_connection import GARMIN_USER
+from tests.providers.garmin.test_garmin_push_without_active_connection import HRV as OLD_HRV
 from tests.providers.google_health.test_google_push_without_active_connection import notification
 
 ACCOUNT = "4711"
 SKIPPED = {"status": "skipped", "reason": "collection_paused"}
 BACKFILL = "app.integrations.celery.tasks.garmin.backfill_task"
 TRIGGER = "app.integrations.celery.tasks.garmin.backfill_trigger"
+
+# Yesterday: a user with a state is given nothing older than 90 days.
+YESTERDAY = datetime.now(UTC) - timedelta(days=1)
+RECENT = {"startTimeInSeconds": int(YESTERDAY.timestamp())}
+HRV = {"hrv": [OLD_HRV["hrv"][0] | RECENT | {"calendarDate": YESTERDAY.date().isoformat()}]}
+ACTIVITY = {"activities": [OLD_ACTIVITY["activities"][0] | RECENT]}
 
 # One message per provider whose handler resolves a single connection.
 MESSAGES: dict[str, dict[str, Any]] = {
