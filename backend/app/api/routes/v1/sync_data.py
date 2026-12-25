@@ -13,6 +13,7 @@ from app.integrations.celery.tasks import (
 )
 from app.schemas.enums import ProviderName
 from app.services import ApiKeyDep
+from app.services.collection_state_service import collection_state_service
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.polar.data_247 import Polar247Data
 from app.services.providers.polar.last_night import ask_polar_for_last_night
@@ -117,8 +118,10 @@ def sync_user_data(
     - `async=true` (default): Dispatches sync to background Celery worker. Returns immediately with task ID.
     - `async=false`: Executes synchronously (may timeout for large data sets).
 
-    Requires valid API key and active connection for the user.
+    Requires valid API key and active connection for the user. 409 while collection is paused for them.
     """
+    collection_state_service.refuse_if_paused(db, user_id)
+
     if run_async:
         # The async worker (sync_vendor_data) always syncs all data types and
         # does not accept per-type or provider-specific flags. Reject requests
@@ -288,6 +291,7 @@ def sync_polar_last_night(user_id: UUID, db: DbSession, _api_key: ApiKeyDep) -> 
 def sync_historical_data(
     provider: Annotated[ProviderName, Path(description="Data provider")],
     user_id: UUID,
+    db: DbSession,
     _api_key: ApiKeyDep,
     days: Annotated[
         int,
@@ -321,7 +325,10 @@ def sync_historical_data(
     Once your integration calls this endpoint explicitly, set
     ``HISTORICAL_SYNC_ON_CONNECT=false``. The flag will default to
     ``false`` in a future release and is planned for removal afterwards.
+
+    409 while collection is paused for the user.
     """
+    collection_state_service.refuse_if_paused(db, user_id)
     strategy = factory.get_provider(provider.value)
 
     try:

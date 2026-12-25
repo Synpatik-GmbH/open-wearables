@@ -62,7 +62,11 @@ class PolarStrategy(BaseProviderStrategy):
     @property
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
-            rest_pull=True, webhook_ping=True, webhook_registration_api=True, webhook_inbound_secret=True
+            rest_pull=True,
+            webhook_ping=True,
+            webhook_registration_api=True,
+            webhook_inbound_secret=True,
+            pulls_from_cursor=False,
         )
 
     @property
