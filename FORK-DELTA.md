@@ -598,7 +598,8 @@ connection), both empty. **A user without a row is collected exactly as before.*
   a phone upload with success or, with `APPLE_XML_UPLOAD_COMPLETION_MODE=sns`, the first storage
   message for the file arrived (that answer to `multipart/complete` only says the file is stored).
   A storage message that comes again during the pause changes nothing for an import accepted before.
-  `TestAcceptedBeforeThePause` holds this for each way in.
+  `TestAcceptedBeforeThePause` (imports) and
+  `test_an_upload_accepted_before_the_pause_is_processed_during_it` (phone) hold this.
 - A state or mark that cannot be read, and a stopped backfill run that cannot be closed, are
   reported with `log_and_capture_error`.
 - **Afterwards:** the first live pull starts at the mark (`from_at`), never before 00:00

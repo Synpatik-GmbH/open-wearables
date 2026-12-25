@@ -4,7 +4,7 @@ Each refusal is paired with a user whose pause has ended, on the same route.
 """
 
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -14,7 +14,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.constants.sdk_providers import sdk_providers
-from app.models import PolarRegistration, User, WearableHistorySource
+from app.integrations.celery.tasks.process_sdk_upload_task import process_sdk_upload
+from app.models import DataPointSeries, DataSource, PolarRegistration, User, WearableHistorySource
 from app.services.collection_state_service import COLLECTION_PAUSED_DETAIL
 from app.services.providers.polar.data_247 import Polar247Data
 from app.services.sdk_token_service import create_sdk_user_token
@@ -70,6 +71,25 @@ class TestPhoneUpload:
         for door in doors.values():
             door.assert_not_called()
         assert db.scalar(select(func.count()).select_from(WearableHistorySource)) == 0
+
+    def test_an_upload_accepted_before_the_pause_is_processed_during_it(
+        self, client: TestClient, db: Session, user: User, api_key_header: dict, doors: dict[str, MagicMock]
+    ) -> None:
+        when = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+        beat = {"id": "r", "type": "HKQuantityTypeIdentifierHeartRate", "value": 61, "unit": "count/min"}
+        beat |= {"startDate": when, "endDate": when}
+        body = SDK_BODY | {"data": {"records": [beat], "workouts": [], "sleep": []}}
+        url = f"/api/v1/sdk/users/{user.id}/sync"
+        assert client.post(url, headers=api_key_header, json=body).status_code == 202
+        CollectionStateFactory(user=user, paused=True)
+        assert client.post(url, headers=api_key_header, json=body).status_code == 503
+        doors["queued"].assert_called_once()
+        with patch("app.integrations.celery.tasks.process_sdk_upload_task.SessionLocal") as session_local:
+            session_local.return_value.__enter__.return_value = db
+            session_local.return_value.__exit__.return_value = None
+            process_sdk_upload.apply(args=doors["queued"].call_args.args, kwargs=doors["queued"].call_args.kwargs)
+        statement = select(func.count()).select_from(DataPointSeries).join(DataSource)
+        assert db.scalar(statement.where(DataSource.user_id == user.id)) == 1
 
     def test_resumed_is_queued(
         self, client: TestClient, resumed: User, api_key_header: dict, doors: dict[str, MagicMock]
