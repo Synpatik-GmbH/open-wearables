@@ -568,3 +568,36 @@ Asked for by Calibra, 30 November 2026: a night as soon as it can be stored afte
 - keeping generic sleep, 11 mutants: never called, the late piece's own wrapper offered too, the late piece's generic never offered, called on every Apple merge, called for every provider (a source-less Health Connect piece), no gap before a covered stage, no tail after the last, the whole span dropped on any overlap, overlapping generic not joined, no stored-both trigger, time not added.
 
 **Deployment.** No migration; rollback is an image swap. **Drop when:** the 0.11.0 upgrade. Take upstream's `sleep_service.py`, `finalize_stale_sleep_task.py`, `sleep_state.py`, `device_types.py`, `config.py` lines and tests, drop the cross-writer merge with them, and delete this entry — after the adapter counts overlapping records once (above). The names match upstream's except the closing rule's (above): resolve to upstream's side only if the upgrade takes upstream's rule.
+
+## Collection paused for a user — 25 December 2026
+
+`PUT /api/v1/users/{user_id}/collection-state` pauses and resumes the collection of one user's
+data without touching connections, tokens or provider registrations. Net-new; migration
+`e5a2c7d94b18` adds `collection_state` (one row per user) and `collection_catch_up` (one mark per
+connection), both empty. **A user without a row is collected exactly as before.**
+
+- The body is the whole state (`version`, `paused_from`, `paused_until`, `not_before`; null is
+  sent, never left out). Only a newer `version` replaces the stored one; the answer is the stored
+  version. A pause ends by itself at `paused_until`. A state that cannot be read counts as not paused.
+- `app/services/collection_state_service.py` is the one helper every way in asks. **A new way in
+  has to ask it too**, and a new writer has to go through the limits of
+  `wearable_history_ingress_repository.py`.
+
+| Way in | While paused |
+|---|---|
+| pull task, per connection | skipped before the shared-account lock and the call budget; the cursor stays; the pull at connect leaves its start as a mark |
+| `/sync`, `/sync/historical` | 409 |
+| Polar `/sync/last-night` | 200 `{"outcome": "refused", "reason": "collection_paused", "stored": 0}` |
+| provider messages | acknowledged, `{"status": "skipped", "reason": "collection_paused"}`; linked users are asked one by one; lost access and changed permissions are processed |
+| Garmin backfill | does nothing |
+| phone upload | 503 before anything is written, so the phone keeps the data |
+| file import | 409, abort stays open; the storage message is acknowledged and the file left to the clean-up |
+
+- **Afterwards:** the first live pull starts at the mark (`from_at`), never before 00:00
+  Europe/Berlin 90 days ago nor before `not_before`, and deletes the mark only if it succeeded and
+  no later pause set it again. Only for providers that pull from `last_synced_at`
+  (`ProviderCapabilities.pulls_from_cursor`; Polar asks for fixed windows). A provider whose live
+  sync is set to webhook has no live pull, so nothing asks again for what a pause skipped.
+- **Limits:** for a user with a row, during and after a pause, nothing that begins before those two
+  moments is taken in, of any kind. Whole-day values count by date (`is_daily_total`, and
+  `WHOLE_DAY_SERIES` for those that are not sums). Stored rows can still be edited.

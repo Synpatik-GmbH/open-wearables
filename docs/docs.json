@@ -214,7 +214,8 @@
               "GET /api/v1/users/{user_id}/connections",
               "GET /api/v1/users/{user_id}/wearable-history-sources",
               "DELETE /api/v1/users/{user_id}/connections/{provider}",
-              "DELETE /api/v1/users/{user_id}/connections/{provider}/data"
+              "DELETE /api/v1/users/{user_id}/connections/{provider}/data",
+              "PUT /api/v1/users/{user_id}/collection-state"
             ]
           },
           {
