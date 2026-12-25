@@ -2,6 +2,7 @@
 
 import contextlib
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -14,7 +15,13 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models import User, XmlUpload
+from app.repositories.wearable_history_repository import WearableHistoryRepository
 from app.services.apple.apple_xml.sns_service import SNSService
+from app.services.apple.apple_xml.xml_upload_lifecycle import (
+    delete_processed_files,
+    mark_import,
+    record_completed_upload,
+)
 from app.services.collection_state_service import COLLECTION_PAUSED_DETAIL
 from tests.factories import CollectionStateFactory
 from tests.services.test_sns_service import _notification
@@ -101,3 +108,19 @@ def test_a_finished_upload_is_acknowledged_and_its_file_left_to_the_clean_up(
     assert result.status_code == 202
     assert task.delay.call_count == (0 if paused else 1)
     assert db.scalar(select(XmlUpload.state).where(XmlUpload.user_id == user.id)) == state
+
+
+@pytest.mark.parametrize(("connected_days_ago", "deleted"), [(30, True), (0, False), (None, False)])
+def test_the_file_goes_once_the_apple_source_is_past_its_first_week(
+    db: Session, user: User, connected_days_ago: int | None, deleted: bool
+) -> None:
+    """The clean-up's own rule, the same as after a failed import: until then the file is kept."""
+    if connected_days_ago is not None:
+        connected_at = datetime.now(UTC) - timedelta(days=connected_days_ago)
+        WearableHistoryRepository().begin_source(db, user.id, "apple", connected_at)
+    key = f"{user.id}/raw/export.xml"
+    record_completed_upload(db, "b", key, str(user.id))
+    mark_import(db, "b", key, "failed")
+    s3 = MagicMock()
+    delete_processed_files(db, s3)
+    assert s3.delete_object.call_count == int(deleted)

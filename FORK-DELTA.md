@@ -591,7 +591,7 @@ connection), both empty. **A user without a row is collected exactly as before.*
 | provider messages | acknowledged, `{"status": "skipped", "reason": "collection_paused"}`; linked users are asked one by one; lost access and changed permissions are processed |
 | Garmin backfill | does nothing |
 | phone upload | 503 before anything is written, so the phone keeps the data |
-| file import | 409, abort stays open; the storage message is acknowledged and the file left to the clean-up |
+| file import | 409, abort stays open; the storage message is acknowledged and the upload marked `failed` |
 
 - **Afterwards:** the first live pull starts at the mark (`from_at`), never before 00:00
   Europe/Berlin 90 days ago nor before `not_before`, and deletes the mark only if it succeeded and
@@ -601,3 +601,16 @@ connection), both empty. **A user without a row is collected exactly as before.*
 - **Limits:** for a user with a row, during and after a pause, nothing that begins before those two
   moments is taken in, of any kind. Whole-day values count by date (`is_daily_total`, and
   `WHOLE_DAY_SERIES` for those that are not sums). Stored rows can still be edited.
+- **Known limit: an uploaded file that was not imported.** It is deleted as after a failed import,
+  by `delete_processed_files`, once the user's Apple source is past its first week. A user without
+  an Apple source keeps the file until there is one, as today.
+
+**Tests.** `test_collection_state.py`, `test_collection_paused_routes.py`,
+`test_collection_paused_file_import.py` (`tests/api/v1`), `test_collection_state_service.py`,
+`test_collection_state_migration.py`, `test_collection_limits_ingress.py` (`tests/services`),
+`test_sync_vendor_data_collection_paused.py`, `test_webhook_push_collection_paused.py`
+(`tests/tasks`). `TestWithoutAState` and `TestWithoutARow` hold that a user without a row sees no change.
+
+**Deployment.** Migration `e5a2c7d94b18` before the code; both tables start empty and nothing
+changes until the route is called. Rollback is an image swap: the older code ignores the tables,
+so a pause that is running stops being honoured.

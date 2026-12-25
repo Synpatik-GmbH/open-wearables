@@ -199,7 +199,8 @@ class SNSService:
             with SessionLocal() as db:
                 record_completed_upload(db, bucket_name, object_key, user_id)
                 if collection_state_service.is_paused(db, user_id):
-                    # Not imported, now or later. As a failed import its file is deleted by the clean-up.
+                    # Not imported, now or later. Its file is treated as after a failed import: the
+                    # clean-up deletes it once the user's Apple source is past its first week.
                     mark_import(db, bucket_name, object_key, "failed")
                     log_structured(
                         logger,

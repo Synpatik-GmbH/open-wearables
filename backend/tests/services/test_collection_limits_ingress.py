@@ -403,6 +403,56 @@ class TestFileImport:
         assert skipper.samples(old) == []
 
 
+class TestWithoutAState:
+    """Data far older than any limit, for a user nobody ever paused: taken in as before."""
+
+    OLD = NOW - timedelta(days=200)
+
+    @pytest.mark.parametrize("write", [_create_one, _create_many, _merge_sleep])
+    def test_old_records_are_kept(
+        self, db: Session, plain: User, write: Callable[[Session, EventRecordCreate], None]
+    ) -> None:
+        write(db, _event(plain, self.OLD, "sleep"))
+        assert _count(db, EventRecord, plain) == 1
+
+    def test_old_samples_are_kept(self, db: Session, plain: User) -> None:
+        for provider, series in [("oura", "steps"), ("oura", "weight"), *sorted(WHOLE_DAY_SERIES)]:
+            sample = _sample(plain, self.OLD, SeriesType(series), provider)
+            DataPointSeriesRepository(DataPointSeries).bulk_create(db, [sample])
+        assert _count(db, DataPointSeries, plain) == 2 + len(WHOLE_DAY_SERIES)
+
+    def test_old_scores_are_kept(self, db: Session, plain: User) -> None:
+        health_score_service.create(db, _score(plain, self.OLD))
+        health_score_service.bulk_create(db, [_score(plain, self.OLD - timedelta(days=1))])
+        assert _count(db, HealthScore, plain) == 2
+
+    def test_an_old_upload_is_kept_and_its_night_closed(self, db: Session, plain: User) -> None:
+        WearableHistoryRepository().begin_source(db, plain.id, "apple", NOW)
+        content = json.dumps(sanitize_sdk_payload(db, plain.id, _payload(self.OLD)))
+        with patch("app.integrations.celery.tasks.finalize_stale_sleep_task.finalize_stale_sleeps"):
+            import_service.import_data_from_request(db, content, "application/json", str(plain.id))
+        assert (_count(db, EventRecord, plain), _count(db, DataPointSeries, plain)) == (2, 2)
+
+    def test_an_old_open_night_is_stored_when_it_closes(self, db: Session, plain: User) -> None:
+        state = _open_night(plain.id, self.OLD)
+        save_sleep_state(str(plain.id), state)
+        finish_sleep(db, str(plain.id), state)
+        assert _count(db, EventRecord, plain) == 1
+
+    def test_years_of_history_in_a_file_are_kept(self, db: Session, plain: User) -> None:
+        start = NOW - timedelta(days=2000)
+        skipper = PrestartSkipper.for_member(db, str(plain.id))
+        samples = [_sample(plain, start, s, "apple") for s in (SeriesType.steps, SeriesType.weight)]
+        night = SleepRecord(stage="light", startDate=start, endDate=start + timedelta(hours=7))
+        request = SyncRequest(
+            provider="apple", sdkVersion="n/a", syncTimestamp=NOW, data=SyncRequestData(sleep=[night])
+        )
+        assert len(skipper.samples(samples)) == 2
+        assert len(skipper.workouts([(_event(plain, start), None)])) == 1
+        assert len(skipper.sleep(request).data.sleep) == 1
+        assert skipper.skipped == 0
+
+
 def test_freezegun_does_not_move_the_limits(db: Session, user: User) -> None:
     """The limits are the database's clock, as every other state read is."""
     with freeze_time(NOW - timedelta(days=400)):

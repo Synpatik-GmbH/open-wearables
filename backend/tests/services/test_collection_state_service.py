@@ -21,7 +21,7 @@ class TestPaused:
     def test_no_row_is_not_paused_and_has_no_limits(self, db: Session) -> None:
         user = UserFactory()
         assert collection_state_service.is_paused(db, user.id) is False
-        assert collection_state_service.limits(db, user.id) is None
+        assert collection_state_service.snapshot(db, user.id) is None
 
     def test_a_running_pause(self, db: Session) -> None:
         user = UserFactory()
@@ -34,7 +34,7 @@ class TestPaused:
         user = UserFactory()
         CollectionStateFactory(user=user)
         assert collection_state_service.is_paused(db, user.id) is False
-        assert collection_state_service.limits(db, user.id) is not None
+        assert collection_state_service.snapshot(db, user.id) is not None
 
     def test_a_pause_past_its_end_is_over_without_a_write(self, db: Session) -> None:
         user = UserFactory()
@@ -62,7 +62,7 @@ class TestPaused:
         db.execute(text("ALTER TABLE collection_state RENAME TO collection_state_gone"))
         db.execute(text("ALTER TABLE collection_catch_up RENAME TO collection_catch_up_gone"))
         assert collection_state_service.is_paused(db, user.id) is False
-        assert collection_state_service.limits(db, user.id) is None
+        assert collection_state_service.snapshot(db, user.id) is None
         assert collection_state_service.catch_up_mark(db, connection.id) is None
         assert db.scalar(text("SELECT 1")) == 1
         assert "Could not read the collection state" in capsys.readouterr().out

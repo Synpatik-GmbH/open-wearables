@@ -11,7 +11,6 @@ from sqlalchemy.orm import Session
 
 from app.repositories.collection_state_repository import CatchUpMark, CollectionSnapshot, CollectionStateRepository
 from app.schemas.collection_state import CollectionStateWrite
-from app.utils.collection_limits import CollectionLimits
 
 # What a way in that answers with a reason says while collection is paused.
 COLLECTION_PAUSED = "collection_paused"
@@ -54,11 +53,6 @@ class CollectionStateService:
     def is_paused(self, db: Session, user_id: UUID | str | None) -> bool:
         snapshot = self.snapshot(db, user_id)
         return snapshot is not None and snapshot.paused
-
-    def limits(self, db: Session, user_id: UUID | str | None) -> CollectionLimits | None:
-        """How far back data is taken in for the user. None: everything is."""
-        snapshot = self.snapshot(db, user_id)
-        return snapshot.limits if snapshot is not None else None
 
     def refuse_if_paused(self, db: Session, user_id: UUID | str) -> None:
         """For a route that was asked to fetch or take in data: 409 while collection is paused."""

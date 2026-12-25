@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.constants.sdk_providers import sdk_providers
 from app.models import PolarRegistration, User, WearableHistorySource
 from app.services.collection_state_service import COLLECTION_PAUSED_DETAIL
 from app.services.providers.polar.data_247 import Polar247Data
@@ -54,10 +55,17 @@ class TestPhoneUpload:
     def _sync(self, client: TestClient, user_id: object, headers: dict[str, str], provider: str = "apple") -> Any:
         return client.post(f"/api/v1/sdk/users/{user_id}/sync", headers=headers, json=SDK_BODY | {"provider": provider})
 
+    @pytest.mark.parametrize("provider", sorted(sdk_providers()))
     def test_paused_is_503_and_nothing_is_kept(
-        self, client: TestClient, db: Session, paused: User, api_key_header: dict, doors: dict[str, MagicMock]
+        self,
+        client: TestClient,
+        db: Session,
+        paused: User,
+        api_key_header: dict,
+        doors: dict[str, MagicMock],
+        provider: str,
     ) -> None:
-        response = self._sync(client, paused.id, api_key_header)
+        response = self._sync(client, paused.id, api_key_header, provider)
         assert (response.status_code, response.json()["detail"]) == (503, COLLECTION_PAUSED_DETAIL)
         for door in doors.values():
             door.assert_not_called()
