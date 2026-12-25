@@ -21,7 +21,7 @@ import redis as redis_lib
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import Column, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
 from testcontainers.postgres import PostgresContainer
 from testcontainers.redis import RedisContainer
@@ -107,6 +107,12 @@ def engine(_postgres_url: str) -> Any:
         google_migration = importlib.util.module_from_spec(google_spec)
         google_spec.loader.exec_module(google_migration)
         google_migration.upgrade()
+        # FORK: that migration makes xml_uploads without the column added later; take it from the model.
+        refused = BaseDbModel.metadata.tables["xml_uploads"].c.refused
+        Operations(MigrationContext.configure(connection)).add_column(
+            "xml_uploads",
+            Column(refused.name, refused.type, server_default=refused.server_default.arg, nullable=refused.nullable),
+        )
 
     # Seed series type definitions (these need to exist for foreign key constraints)
     with Session(bind=test_engine) as session:

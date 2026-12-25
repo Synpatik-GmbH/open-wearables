@@ -15,6 +15,8 @@ from tests.factories import UserConnectionFactory, UserFactory
 
 PATH = Path(__file__).parents[2] / "migrations/versions/2026_12_25_1200-e5a2c7d94b18_collection_state.py"
 TABLES = ("collection_state", "collection_catch_up")
+COMPARED = (*TABLES, "xml_uploads")
+UPLOAD = "INSERT INTO xml_uploads (id, user_id, bucket, object_key) VALUES (gen_random_uuid(), :u, 'b', 'k')"
 EPOCH_MS = 1_767_600_000_000
 
 
@@ -26,7 +28,7 @@ def _columns(db: Session) -> dict:
             inspector.get_pk_constraint(table)["constrained_columns"],
             [(f["constrained_columns"], f["referred_table"], f["options"]) for f in inspector.get_foreign_keys(table)],
         )
-        for table in TABLES
+        for table in COMPARED
     }
 
 
@@ -42,11 +44,14 @@ def test_down_and_up_give_the_tables_the_models_describe_and_they_work_for_an_ex
     with Operations.context(MigrationContext.configure(db.connection())):
         module.downgrade()
         assert not set(TABLES) & set(inspect(db.connection()).get_table_names())
+        db.execute(text(UPLOAD), {"u": user.id})
         module.upgrade()
 
     assert {table: (sorted(columns), *rest) for table, (columns, *rest) in _columns(db).items()} == from_models
     # A user from before the migration is not paused and has no limits.
     assert collection_state_service.snapshot(db, user.id) is None
+    # Nor was an upload from before it refused.
+    assert db.scalar(text("SELECT refused FROM xml_uploads WHERE user_id = :u"), {"u": user.id}) is False
 
     now = datetime.now(UTC)
     state = CollectionStateWrite(

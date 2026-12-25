@@ -574,7 +574,8 @@ Asked for by Calibra, 30 November 2026: a night as soon as it can be stored afte
 `PUT /api/v1/users/{user_id}/collection-state` pauses and resumes the collection of one user's
 data without touching connections, tokens or provider registrations. Net-new; migration
 `e5a2c7d94b18` adds `collection_state` (one row per user) and `collection_catch_up` (one mark per
-connection), both empty. **A user without a row is collected exactly as before.**
+connection), both empty, and `xml_uploads.refused`, false for every upload recorded before. **A user
+without a row is collected exactly as before.**
 
 - The body is the whole state (`version`, `paused_from`, `paused_until`, `not_before`; null is
   sent, never left out). Only a newer `version` replaces the stored one; the answer is the stored
@@ -591,13 +592,15 @@ connection), both empty. **A user without a row is collected exactly as before.*
 | provider messages | acknowledged, `{"status": "skipped", "reason": "collection_paused"}`; linked users are asked one by one; lost access, changed permissions and deletions (Whoop `*.deleted`, Strava activity delete) are processed, a deletion without moving the cursor |
 | Garmin backfill | asks for nothing; a run in progress ends and releases its locks, and every linked user who has not finished a run is started in its place; if another profile already holds the shared lock, its run is left alone |
 | phone upload | 503 before anything is written, so the phone keeps the data |
-| file import | 409, abort stays open; the storage message is acknowledged and the upload marked `failed` |
+| file import | 409, abort stays open; the storage message is acknowledged and the upload recorded as `failed` and `refused` |
 
 - **Data accepted before a pause is still processed, retries included; nothing that arrives during it
   is taken in.** So the workers do not ask again. Accepted means: the route answered an import or
   a phone upload with success or, with `APPLE_XML_UPLOAD_COMPLETION_MODE=sns`, the first storage
   message for the file arrived (that answer to `multipart/complete` only says the file is stored).
-  A storage message that comes again during the pause changes nothing for an import accepted before.
+  That first message decides for good: when it comes again, during the pause or after it, a refused
+  file stays refused and an accepted one is queued again, as without a pause. The same export uploaded
+  again is a new file with a new key.
   `TestAcceptedBeforeThePause` (imports) and
   `test_an_upload_accepted_before_the_pause_is_processed_during_it` (phone) hold this.
 - A state or mark that cannot be read, and a stopped backfill run that cannot be closed, are
@@ -636,5 +639,5 @@ connection), both empty. **A user without a row is collected exactly as before.*
 (`tests/tasks`). `TestWithoutAState` and `TestWithoutARow` hold that a user without a row sees no change.
 
 **Deployment.** Migration `e5a2c7d94b18` before the code; both tables start empty and nothing
-changes until the route is called. Rollback is an image swap: the older code ignores the tables,
-so a pause that is running stops being honoured.
+changes until the route is called. Rollback is an image swap: the older code ignores the tables and
+the column, so a pause that is running stops being honoured.

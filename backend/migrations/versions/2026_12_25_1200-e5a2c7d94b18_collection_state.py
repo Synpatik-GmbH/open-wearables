@@ -1,6 +1,7 @@
 """FORK: collection paused for a user: the state, and where the pull after a pause starts.
 
-Both tables start empty, and a user without a row is collected as before.
+Both tables start empty, and a user without a row is collected as before. An upload recorded
+before this was never refused.
 
 Revision ID: e5a2c7d94b18
 Revises: c4f8a2d17e63
@@ -39,8 +40,10 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["user_connection_id"], ["user_connection.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("user_connection_id"),
     )
+    op.add_column("xml_uploads", sa.Column("refused", sa.Boolean(), server_default=sa.text("false"), nullable=False))
 
 
 def downgrade() -> None:
+    op.drop_column("xml_uploads", "refused")
     op.drop_table("collection_catch_up")
     op.drop_table("collection_state")

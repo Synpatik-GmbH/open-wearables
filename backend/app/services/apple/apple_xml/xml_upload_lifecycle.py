@@ -31,17 +31,18 @@ def _member(user_id: str) -> UUID | None:
         return None
 
 
-def record_completed_upload(db: Session, bucket: str, object_key: str, user_id: str) -> bool:
+def record_completed_upload(db: Session, bucket: str, object_key: str, user_id: str, *, refused: bool = False) -> bool:
     """Track a completed upload once; an unknown member has no history to purge and no row.
 
-    True when this call is the one that added the row.
+    FORK: ``refused`` counts only in the call that adds the row. Returns whether the upload is
+    refused, now and at every later call.
     """
     member = _member(user_id)
     if member is None:
         return False
-    added = _repository.record_completed(db, bucket, object_key, member)
+    is_refused = _repository.record_completed(db, bucket, object_key, member, refused)
     db.commit()
-    return added
+    return is_refused
 
 
 def mark_import(db: Session, bucket: str, object_key: str, state: str) -> None:

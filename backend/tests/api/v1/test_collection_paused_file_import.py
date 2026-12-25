@@ -19,6 +19,7 @@ from app.integrations.celery.tasks.process_aws_upload_task import complete_and_p
 from app.integrations.celery.tasks.process_xml_upload_task import process_xml_upload
 from app.models import DataPointSeries, DataSource, User, XmlUpload
 from app.repositories.wearable_history_repository import WearableHistoryRepository
+from app.services.apple.apple_xml.aws_service import build_object_key
 from app.services.apple.apple_xml.sns_service import SNSService
 from app.services.apple.apple_xml.xml_upload_lifecycle import (
     delete_processed_files,
@@ -161,10 +162,10 @@ class TestAcceptedBeforeThePause:
             yield client.return_value
 
     @staticmethod
-    def _message(user: User) -> int:
+    def _message(user: User, key: str | None = None) -> int:
         record = {
             "eventSource": "aws:s3",
-            "s3": {"bucket": {"name": "b"}, "object": {"key": f"{user.id}/raw/export.xml"}},
+            "s3": {"bucket": {"name": "b"}, "object": {"key": key or f"{user.id}/raw/export.xml"}},
         }
         with patch.object(settings, "apple_xml_upload_completion_mode", "sns"):
             return SNSService()._process_s3_notification(_notification({"Records": [record]})).status_code
@@ -209,16 +210,47 @@ class TestAcceptedBeforeThePause:
         assert storage.get_object.call_count == 2
         assert (self._stored(db, user), self._state(db, user)) == (1, "imported")
 
-    def test_an_import_whose_storage_message_comes_again_during_the_pause(
+    def test_an_accepted_file_stays_accepted_whenever_its_message_comes_again(
         self, db: Session, user: User, storage: MagicMock
     ) -> None:
         with patch.object(process_aws_upload, "delay") as queued:
             assert self._message(user) == 202
-            CollectionStateFactory(user=user, paused=True)
+            state = CollectionStateFactory(user=user, paused=True)
+            # The first message may have failed to queue the import, so each one queues it again.
             assert self._message(user) == 202
-        queued.assert_called_once()
-        # Marked failed, its file could be deleted before the import has read it.
-        assert self._state(db, user) == "pending_import"
-        process_aws_upload.apply(kwargs=queued.call_args.kwargs)
+            assert self._state(db, user) == "pending_import"
+            state.paused_from = state.paused_until = None
+            db.flush()
+            assert self._message(user) == 202
+        assert queued.call_count == 3
+        for call in queued.call_args_list:
+            process_aws_upload.apply(kwargs=call.kwargs)
+        # Read twice by the first import, which is tried again, and by no other.
         assert storage.get_object.call_count == 2
         assert (self._stored(db, user), self._state(db, user)) == (1, "imported")
+
+    def test_a_refused_file_stays_refused_and_uploaded_again_it_is_imported(
+        self, db: Session, user: User, storage: MagicMock
+    ) -> None:
+        refused, uploaded_again = (build_object_key(str(user.id), "export.xml") for _ in range(2))
+        state = CollectionStateFactory(user=user, paused=True)
+        with patch.object(process_aws_upload, "delay") as queued:
+            assert self._message(user, refused) == 202
+            assert self._message(user, refused) == 202
+            state.paused_from = state.paused_until = None
+            db.flush()
+            assert self._message(user, refused) == 202
+            queued.assert_not_called()
+            assert self._state(db, user) == "failed"
+            assert self._message(user, uploaded_again) == 202
+        assert [call.kwargs["object_key"] for call in queued.call_args_list] == [uploaded_again]
+        process_aws_upload.apply(kwargs=queued.call_args.kwargs)
+        assert self._stored(db, user) == 1
+
+    def test_an_accepted_import_that_failed_is_not_a_refusal(self, db: Session, user: User) -> None:
+        with patch.object(process_aws_upload, "delay") as queued:
+            self._message(user)
+            mark_import(db, "b", f"{user.id}/{self.KEY}", "failed")
+            CollectionStateFactory(user=user, paused=True)
+            self._message(user)
+        assert queued.call_count == 2
