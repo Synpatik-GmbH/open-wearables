@@ -251,14 +251,21 @@ class TestAfterThePause:
         sync_vendor_data(str(connection.user_id))
         assert _started(strategy) == ago(days=3)
 
+    @pytest.mark.parametrize("historical", [True, False])
     def test_an_explicit_or_historical_start_is_limited_too_and_leaves_the_mark(
-        self, db: Session, strategy: MagicMock, connection: UserConnection, marked: Callable[..., None]
+        self,
+        db: Session,
+        strategy: MagicMock,
+        connection: UserConnection,
+        marked: Callable[..., None],
+        historical: bool,
     ) -> None:
         marked(ago(days=12), not_before=ago(days=3))
-        for historical in (True, False):
-            sync_vendor_data(str(connection.user_id), start_date=ago(days=90).isoformat(), is_historical=historical)
-            assert _started(strategy) == ago(days=3)
-            assert _mark(db, connection) == (ago(days=12), 4)
+        sync_vendor_data(str(connection.user_id), start_date=ago(days=90).isoformat(), is_historical=historical)
+        assert _started(strategy) == ago(days=3)
+        assert _mark(db, connection) == (ago(days=12), 4)
+        # Nor does it spend one of the attempts.
+        assert db.get_one(CollectionCatchUp, connection.id).attempts == 0
 
     def test_a_window_that_ends_before_the_limit_is_asked_as_it_is(
         self, db: Session, strategy: MagicMock, connection: UserConnection, marked: Callable[..., None]
