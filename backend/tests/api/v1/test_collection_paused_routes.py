@@ -117,6 +117,34 @@ class TestSyncRoutes:
         assert any(door.called for door in doors)
 
 
+class TestLiveWorkoutRoutes:
+    """They store nothing, but they fetch from the provider."""
+
+    @pytest.fixture
+    def provider(self) -> Iterator[MagicMock]:
+        with patch("app.api.routes.v1.vendor_workouts.factory") as factory:
+            workouts = factory.get_provider.return_value.workouts
+            workouts.get_workouts_from_api.return_value = [{"id": "w"}]
+            workouts.get_workout_detail_from_api.return_value = {"id": "w"}
+            yield factory.get_provider
+
+    @pytest.mark.parametrize("path", ["workouts", "workouts/w"])
+    def test_paused_is_409_and_the_provider_is_not_asked(
+        self, client: TestClient, paused: User, api_key_header: dict, provider: MagicMock, path: str
+    ) -> None:
+        response = client.get(f"/api/v1/providers/suunto/users/{paused.id}/{path}", headers=api_key_header)
+        assert (response.status_code, response.json()["detail"]) == (409, COLLECTION_PAUSED_DETAIL)
+        provider.assert_not_called()
+
+    @pytest.mark.parametrize("path", ["workouts", "workouts/w"])
+    def test_resumed_is_answered(
+        self, client: TestClient, resumed: User, api_key_header: dict, provider: MagicMock, path: str
+    ) -> None:
+        response = client.get(f"/api/v1/providers/suunto/users/{resumed.id}/{path}", headers=api_key_header)
+        assert response.status_code == 200
+        assert "w" in response.text
+
+
 class TestLastNight:
     @pytest.fixture
     def polar(self) -> Iterator[FakePolar]:

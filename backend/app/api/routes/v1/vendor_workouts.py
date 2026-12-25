@@ -6,6 +6,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, status
 from app.database import DbSession
 from app.schemas.enums import ProviderName
 from app.services import ApiKeyDep
+from app.services.collection_state_service import collection_state_service
 from app.services.providers.factory import ProviderFactory
 
 router = APIRouter()
@@ -53,8 +54,9 @@ def get_user_workouts(
     - **Polar**: Returns exercises (Polar's term for workouts)
     - **Garmin**: Returns activities from Health API
 
-    Requires valid API key and active connection for the user.
+    Requires valid API key and active connection for the user. 409 while collection is paused for the user.
     """
+    collection_state_service.refuse_if_paused(db, user_id)
     strategy = factory.get_provider(provider.value)
 
     if not strategy.workouts:
@@ -98,8 +100,9 @@ def get_user_workout_detail(
     - **Polar**: Returns detailed exercise data
     - **Garmin**: Returns detailed activity data
 
-    Requires valid API key and active connection for the user.
+    Requires valid API key and active connection for the user. 409 while collection is paused for the user.
     """
+    collection_state_service.refuse_if_paused(db, user_id)
     strategy = factory.get_provider(provider.value)
 
     if not strategy.workouts:
