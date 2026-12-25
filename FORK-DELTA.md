@@ -589,7 +589,7 @@ connection), both empty. **A user without a row is collected exactly as before.*
 | `/sync`, `/sync/historical`, the two live workout routes (`vendor_workouts.py`) | 409 |
 | Polar `/sync/last-night` | 200 `{"outcome": "refused", "reason": "collection_paused", "stored": 0}` |
 | provider messages | acknowledged, `{"status": "skipped", "reason": "collection_paused"}`; linked users are asked one by one; lost access, changed permissions and deletions (Whoop `*.deleted`, Strava activity delete) are processed, a deletion without moving the cursor |
-| Garmin backfill | asks for nothing; a run in progress ends and releases its locks, and every linked user who has not finished a run is started in its place |
+| Garmin backfill | asks for nothing; a run in progress ends and releases its locks, and every linked user who has not finished a run is started in its place; if another profile already holds the shared lock, its run is left alone |
 | phone upload | 503 before anything is written, so the phone keeps the data |
 | file import | 409, abort stays open; the storage message is acknowledged and the upload marked `failed` |
 

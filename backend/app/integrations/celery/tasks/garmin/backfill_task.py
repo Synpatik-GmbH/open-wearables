@@ -52,6 +52,7 @@ from app.services.providers.garmin.backfill_state import (
 from app.services.sync_coordination import (
     clear_secondaries,
     get_secondary_user_ids,
+    has_primary,
     register_secondary,
     release_primary_for_user,
     store_primary_token,
@@ -127,6 +128,11 @@ def stop_paused_backfill(user_id: str) -> None:
         return
 
     release_primary_for_user("garmin", provider_user_id, UUID(user_id), scope="backfill")
+    # The lock runs out before the key does. Once another profile has taken it, the profiles are
+    # registered behind that run, which goes on as it is.
+    if has_primary("garmin", provider_user_id, scope="backfill"):
+        _close_stopped_run(user_id, SyncSource.BACKFILL)
+        return
     clear_secondaries("garmin", provider_user_id, scope="backfill")
 
     with SessionLocal() as db:

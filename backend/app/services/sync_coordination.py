@@ -258,6 +258,11 @@ def release_primary_for_user(
     return release_primary(provider, provider_user_id, user_id, token, scope=scope)
 
 
+def has_primary(provider: str, provider_user_id: str, *, scope: str = "pull") -> bool:
+    """Whether anyone holds the lock of this shared account."""
+    return bool(get_redis_client().exists(_primary_key(provider, provider_user_id, scope)))
+
+
 def register_secondary(
     provider: str,
     provider_user_id: str,

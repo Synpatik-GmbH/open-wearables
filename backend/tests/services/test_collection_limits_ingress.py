@@ -308,6 +308,12 @@ def _google(db: Session, user: User, day: datetime) -> None:
     )
 
 
+def _withings(db: Session, user: User, day: datetime) -> None:
+    row = {"date": day.date().isoformat(), "timezone": "Europe/Berlin", "steps": 9, "distance": 8.0}
+    row |= {"calories": 100.0, "totalcalories": 1900.0}
+    timeseries_service.bulk_create_samples(db, _data_247("withings").normalize_activity([row], user.id))
+
+
 def _data_247(provider: str) -> Any:
     return ProviderFactory().get_provider(provider).data_247
 
@@ -328,6 +334,7 @@ WHOLE_DAYS: list[tuple[str, Callable[[Session, User, datetime], None], int]] = [
     ("sensorbio recovery and its scores", _sensorbio, 5),
     ("ultrahuman vo2 max", _ultrahuman, 1),
     ("whoop energy and strain", _whoop, 2),
+    ("withings activity and basal energy", _withings, 4),
     ("google resting heart rate", _google, 1),
 ]
 

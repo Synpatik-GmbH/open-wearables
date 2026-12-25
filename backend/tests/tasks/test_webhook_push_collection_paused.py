@@ -23,6 +23,7 @@ from app.schemas.auth import ConnectionStatus
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.garmin.backfill_state import advance_window, init_window_state
 from app.services.providers.google_health.webhook_handler import GoogleWebhookHandler
+from app.services.sync_coordination import get_secondary_user_ids
 from tests.factories import (
     CollectionStateFactory,
     DataSourceFactory,
@@ -331,6 +332,43 @@ class TestGarminBackfillOfASharedAccount:
         raw = get_redis_client().get(f"linked_sync:garmin:{GARMIN_USER}:backfill:primary")
         return str(raw).split(":")[0] if raw else None
 
+    @staticmethod
+    def _registered() -> set[str]:
+        return {str(user_id) for user_id in get_secondary_user_ids("garmin", GARMIN_USER, scope="backfill")}
+
+    @pytest.mark.parametrize("task", ["next", "type"])
+    @pytest.mark.parametrize("held_before", [False, True], ids=["never held the lock", "its lock ran out"])
+    def test_the_pause_of_a_profile_behind_another_run_changes_nothing_there(
+        self, db: Session, user_id: str, queued: list[str], held_before: bool, task: str
+    ) -> None:
+        primary, other = (str(_connect("garmin", GARMIN_USER, paused=None).user_id) for _ in range(2))
+        if held_before:
+            start_full_backfill(user_id)
+            get_redis_client().delete(f"linked_sync:garmin:{GARMIN_USER}:backfill:primary")
+        assert [start_full_backfill(profile)["status"] for profile in (primary, other)] == ["started", "secondary"]
+        if not held_before:
+            assert start_full_backfill(user_id)["status"] == "secondary"
+        registered = self._registered()
+        assert other in registered
+        self._pause(db, user_id)
+        with patch(f"{BACKFILL}.emit_sync_completed") as closed:
+            fired = trigger_next_pending_type(user_id) if task == "next" else trigger_backfill_for_type(user_id, "hrv")
+        assert fired == SKIPPED
+        assert (self._primary(), self._registered(), queued) == (primary, registered, [])
+        # Its own run may be closed, never another's.
+        assert {str(call.args[0]) for call in closed.call_args_list} <= {user_id}
+        assert trigger_next_pending_type(primary)["status"] == "continuing"
+
+    def test_a_lock_that_ran_out_and_nobody_took_is_handed_over(
+        self, db: Session, user_id: str, queued: list[str]
+    ) -> None:
+        linked = str(_connect("garmin", GARMIN_USER, paused=None).user_id)
+        start_full_backfill(user_id)
+        get_redis_client().delete(f"linked_sync:garmin:{GARMIN_USER}:backfill:primary")
+        self._pause(db, user_id)
+        trigger_next_pending_type(user_id)
+        assert queued == [linked]
+
     @pytest.mark.parametrize("task", ["next", "type"])
     def test_the_linked_profiles_go_on(self, db: Session, user_id: str, queued: list[str], task: str) -> None:
         linked = [str(_connect("garmin", GARMIN_USER, paused=paused).user_id) for paused in (None, False)]
@@ -343,6 +381,8 @@ class TestGarminBackfillOfASharedAccount:
 
         assert fires() == SKIPPED
         assert sorted(queued) == sorted(linked)
+        # Each start registers anew; one that is refused must not stay registered.
+        assert self._registered() == set()
         assert str(other_account.user_id) not in queued
         # A second task of the same run finds nothing left to hand over.
         assert fires() == SKIPPED
