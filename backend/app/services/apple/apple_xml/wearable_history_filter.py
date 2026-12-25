@@ -5,6 +5,8 @@ first night is already stored and an XML copy would only duplicate it. Every rec
 before the start date is therefore skipped, the first night's evening included (Andrei's
 accepted exception to R2 for XML arriving after the freeze, 21 Oct 2026). Weight is never
 skipped (R3).
+
+For a user with a collection state, what begins before its limits is skipped too, weight included.
 """
 
 from dataclasses import dataclass
@@ -14,8 +16,10 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.repositories.collection_state_repository import CollectionStateRepository
 from app.repositories.wearable_history_repository import WearableHistoryRepository
 from app.schemas.enums import SeriesType
+from app.utils.collection_limits import CollectionLimits
 from app.utils.wearable_history_clock import BERLIN, recorded_night_date
 
 
@@ -34,6 +38,7 @@ class PrestartSkipper:
     start_date: date | None
     skipped: int = 0
     user_id: str | None = None
+    limits: CollectionLimits | None = None
 
     @classmethod
     def for_member(cls, db: Session, user_id: str) -> "PrestartSkipper":
@@ -42,6 +47,9 @@ class PrestartSkipper:
         return skipper
 
     def refresh(self, db: Session) -> None:
+        if self.user_id is not None:
+            snapshot = CollectionStateRepository().snapshot(db, self.user_id)
+            self.limits = snapshot.limits if snapshot is not None else None
         if self.start_date is not None or self.user_id is None:
             return
         self.start_date = WearableHistoryRepository().frozen_start_date(db, UUID(self.user_id), "apple")
@@ -52,13 +60,26 @@ class PrestartSkipper:
         self.skipped += 1
         return True
 
+    def _too_old(self, begins_at: datetime) -> bool:
+        if self.limits is None or self.limits.admits_instant(begins_at):
+            return False
+        self.skipped += 1
+        return True
+
     def samples(self, samples: list[Any]) -> list[Any]:
         return [
-            s for s in samples if s.series_type == SeriesType.weight or not self._prestart(_berlin_date(s.recorded_at))
+            s
+            for s in samples
+            if not self._too_old(s.recorded_at)
+            and (s.series_type == SeriesType.weight or not self._prestart(_berlin_date(s.recorded_at)))
         ]
 
     def workouts(self, workouts: list[tuple[Any, Any]]) -> list[tuple[Any, Any]]:
-        return [(r, d) for r, d in workouts if not self._prestart(_berlin_date(r.start_datetime))]
+        return [
+            (r, d)
+            for r, d in workouts
+            if not self._too_old(r.start_datetime) and not self._prestart(_berlin_date(r.start_datetime))
+        ]
 
     def sleep(self, sync_request: Any) -> Any:
         if sync_request is None or not sync_request.data.sleep:
@@ -66,7 +87,8 @@ class PrestartSkipper:
         kept = [
             record
             for record in sync_request.data.sleep
-            if not self._prestart(
+            if not self._too_old(record.startDate)
+            and not self._prestart(
                 recorded_night_date(record.startDate, record.endDate, record.zoneOffset)
                 or _berlin_date(record.startDate)
             )

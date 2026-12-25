@@ -26,6 +26,10 @@ class HealthScoreService(
     def get_by_any_component(self, db_session: DbSession, components: list[str]) -> list[HealthScore]:
         return self.crud.get_by_any_component(db_session, components)
 
+    def create(self, db_session: DbSession, creator: HealthScoreCreate) -> HealthScore | None:  # ty:ignore[invalid-method-override]
+        """None, not an error, for a score from before the user's collection limits."""
+        return self.crud.create(db_session, creator)
+
     @handle_exceptions
     def bulk_create(self, db_session: DbSession, scores: list[HealthScoreCreate]) -> None:
         self.crud.bulk_create(db_session, scores)

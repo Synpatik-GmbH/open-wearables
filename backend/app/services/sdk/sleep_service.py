@@ -447,6 +447,14 @@ def finish_sleep(db_session: DbSession, user_id: str, state: SleepState) -> None
         end_time = state.end_time
         start_time = state.start_time
 
+    # FORK: asked for the new piece alone. Merged into a stored night it may begin earlier, and
+    # that night must not be lost.
+    if not WearableHistoryIngressRepository(db_session).event_within_limits(
+        SimpleNamespace(user_id=UUID(user_id), start_datetime=start_time)
+    ):
+        delete_sleep_state(user_id)
+        return
+
     # --- Merge with an adjacent existing session if one exists ---
     source_for_lookup = state.source_name if state.source_name != "unknown" else None
     # FORK (with the port of upstream #1892): an Apple Health night can close before all of

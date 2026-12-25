@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, time
 from typing import Any
 from uuid import UUID
 
@@ -8,8 +8,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import DataSource, EventRecord, SeriesTypeDefinition, UserConnection
+from app.repositories.collection_state_repository import CollectionStateRepository
 from app.repositories.wearable_history_repository import WearableHistoryRepository
 from app.schemas.enums import ProviderName
+from app.utils.collection_limits import CollectionLimits, whole_day_date
+from app.utils.dates import as_utc
 from app.utils.wearable_history_clock import BERLIN, recorded_night_date
 from app.utils.wearable_history_ingress import (
     PreStartDataRejectedError,
@@ -28,6 +31,19 @@ NIGHT_PHYSIOLOGY = frozenset(
         "resting_heart_rate",
         "respiratory_rate",
         "oxygen_saturation",
+    )
+)
+
+# Values for a whole day that their provider's save path does not flag ``is_daily_total``, because
+# they are not sums. ``recorded_at`` is the day, not a moment in it.
+WHOLE_DAY_SERIES = frozenset(
+    (
+        ("garmin", "resting_heart_rate"),
+        ("google_health", "google_hrv_rmssd_daily"),
+        ("google_health", "respiratory_rate"),
+        ("google_health", "resting_heart_rate"),
+        ("polar", "heart_rate_variability_rmssd"),
+        ("polar", "resting_heart_rate"),
     )
 )
 
@@ -78,6 +94,7 @@ class WearableHistoryIngressRepository:
         self.series_codes: dict[int, str | None] = {}
         self.sleep_ranges: dict[tuple[UUID, str], tuple[datetime, datetime, list[EventRecord]]] = {}
         self.now: datetime | None = None
+        self.limits_by_user: dict[UUID, CollectionLimits | None] = {}
 
     def identity(self, observation: Any) -> tuple[UUID, str] | None:
         source_id = getattr(observation, "data_source_id", None)
@@ -257,10 +274,65 @@ class WearableHistoryIngressRepository:
             else self.admits_date(self.identity(score), score.recorded_at.astimezone(BERLIN).date())
         )
 
+    # FORK: how far back data is taken in for a user with a collection state (CollectionLimits).
+    # Asked where data comes in and not in the before_flush listener, so a row that is already
+    # stored can still be edited. Every category and series is asked, weight included.
+
+    def limits(self, observation: Any) -> CollectionLimits | None:
+        """None for a user without a state, and for what names no user; never raises."""
+        user_id = getattr(observation, "user_id", None)
+        if user_id is None and (source_id := getattr(observation, "data_source_id", None)):
+            source = self.db.get(DataSource, source_id)
+            user_id = source.user_id if source is not None else None
+        if user_id is None:
+            return None
+        if user_id not in self.limits_by_user:
+            snapshot = CollectionStateRepository().snapshot(self.db, user_id)
+            self.limits_by_user[user_id] = snapshot.limits if snapshot is not None else None
+        return self.limits_by_user[user_id]
+
+    def event_within_limits(self, record: Any) -> bool:
+        limits = self.limits(record)
+        return limits is None or limits.admits_instant(record.start_datetime)
+
+    def sample_within_limits(self, sample: Any) -> bool:
+        limits = self.limits(sample)
+        if limits is None:
+            return True
+        if getattr(sample, "is_daily_total", None) is True or (
+            (self._provider_of(sample), self.series_code(sample)) in WHOLE_DAY_SERIES
+        ):
+            return limits.admits_whole_day(whole_day_date(sample.recorded_at, sample.zone_offset))
+        return limits.admits_instant(sample.recorded_at)
+
+    def score_within_limits(self, score: Any) -> bool:
+        """A score counts by the record it is about; one without a record, stamped midnight, by its date."""
+        # Computed here from data that was already taken in.
+        if score.provider == ProviderName.INTERNAL:
+            return True
+        limits = self.limits(score)
+        if limits is None:
+            return True
+        parent = self.db.get(EventRecord, score.event_record_id) if score.event_record_id else None
+        if parent is not None:
+            return limits.admits_instant(parent.start_datetime)
+        recorded_at = as_utc(score.recorded_at)
+        if recorded_at.time() == time.min:
+            return limits.admits_whole_day(recorded_at.date())
+        return limits.admits_instant(recorded_at)
+
+    @staticmethod
+    def _provider_of(sample: Any) -> str | None:
+        provider = getattr(sample, "provider", None) or ProviderName.from_source_string(getattr(sample, "source", None))
+        return getattr(provider, "value", provider)
+
     def filter_events(self, records: list[Any]) -> list[Any]:
+        # Before the nights are observed: a night that is not taken in is no evidence either.
+        records = [record for record in records if self.event_within_limits(record)]
         self.observe_events(records)
         return [record for record in records if self.event_admitted(record)]
 
     def filter_samples(self, samples: list[Any]) -> list[Any]:
+        samples = [sample for sample in samples if self.sample_within_limits(sample)]
         self.prime_samples(samples)
         return [sample for sample in samples if self.sample_admitted(sample)]

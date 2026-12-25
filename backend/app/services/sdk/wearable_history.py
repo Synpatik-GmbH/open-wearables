@@ -28,13 +28,15 @@ def _without_sdk_request(event: "Event", _hint: "Hint") -> "Event":
 
 
 def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None) -> dict:
-    """Run before payload persistence and again on worker delivery. Provisional imports stay whole."""
+    """Run before payload persistence and again on worker delivery. Provisional imports stay whole,
+    unless the user has a collection state: then what is older than its limits is taken out."""
     gate = WearableHistoryIngressRepository(db)
     provider = raw.get("provider")
     if not isinstance(provider, str):
         return raw  # Envelope validation remains with the importer; no records are persisted.
     source = gate.source((member, provider))
-    if source is None or gate.now < source.freeze_at:
+    provisional = source is None or gate.now < source.freeze_at
+    if provisional and gate.limits(SimpleNamespace(user_id=member)) is None:
         return raw
     request, dropped = parse_sync_request(raw)
     if dropped:
@@ -110,7 +112,7 @@ def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None
         )
         normalized = SimpleNamespace(**{**vars(raw_interval), "start_datetime": start, "end_datetime": end})
         normalized_intervals.append(normalized)
-        if gate.event_admitted(normalized):
+        if gate.event_within_limits(normalized) and gate.event_admitted(normalized):
             admitted_intervals.append(raw_interval)
     # Keep wrappers of an admitted night for the existing in-bed arithmetic; only
     # its cleaned window supplies night placement and physiology association.
@@ -119,20 +121,19 @@ def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None
         for s in stages
         if any(r.start_datetime <= s.startDate and s.endDate <= r.end_datetime for r in admitted_intervals)
     ]
-    request.data.workouts = [
-        w
-        for w in request.data.workouts
-        if gate.event_admitted(
-            SimpleNamespace(
-                category="workout",
-                user_id=member,
-                provider=provider,
-                start_datetime=w.startDate,
-                end_datetime=w.endDate,
-                zone_offset=w.zoneOffset,
-            )
+    workouts = []
+    for w in request.data.workouts:
+        workout_record = SimpleNamespace(
+            category="workout",
+            user_id=member,
+            provider=provider,
+            start_datetime=w.startDate,
+            end_datetime=w.endDate,
+            zone_offset=w.zoneOffset,
         )
-    ]
+        if gate.event_within_limits(workout_record) and gate.event_admitted(workout_record):
+            workouts.append(w)
+    request.data.workouts = workouts
     # These opaque extensions have no normalized consumers. They can contain additional
     # dated observations, so they cannot bypass the frozen record admission boundary.
     for workout in request.data.workouts:
@@ -151,7 +152,8 @@ def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None
             recorded_at=item.startDate,
             zone_offset=item.zoneOffset,
         )
-        candidates.append((item, sample))
+        if gate.sample_within_limits(sample):
+            candidates.append((item, sample))
     gate.prime_samples([sample for _, sample in candidates])
     kept = []
     for item, sample in candidates:
