@@ -28,6 +28,7 @@ from app.schemas.providers.withings import (
     WithingsSleepSummary,
 )
 from app.services.event_record_service import event_record_service
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.withings.coverage import ACTIVITY_FIELD_MAP, MEASURE_TYPE_MAP, MEASURE_UNIT_FACTOR
@@ -302,6 +303,7 @@ class Withings247Data(Base247DataTemplate):
                 if self._save_sleep_row(db, user_id, row, user_connection_id):
                     processed += 1
             except Exception as e:
+                note_gap(e, one_record=True)
                 db.rollback()
                 log_and_capture_error(
                     e,
@@ -389,6 +391,7 @@ class Withings247Data(Base247DataTemplate):
             )
             return stored is not None
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_and_capture_error(
                 e,
@@ -428,6 +431,7 @@ class Withings247Data(Base247DataTemplate):
             try:
                 results[name] = fn(db, user_id, start_time, end_time)
             except Exception as e:
+                note_gap(e)
                 # A failed domain reports zero rows rather than going missing, so a
                 # caller reading the counts sees the gap instead of a short dict.
                 results[name] = 0

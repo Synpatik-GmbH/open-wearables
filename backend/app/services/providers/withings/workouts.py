@@ -15,6 +15,7 @@ from app.database import DbSession
 from app.schemas.model_crud.activities import EventRecordCreate, EventRecordDetailCreate
 from app.schemas.providers.withings import WithingsWorkout
 from app.services.event_record_service import event_record_service
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.providers.withings.handlers.rpc_client import paginate
 from app.services.providers.withings.handlers.timezone import zone_offset_at
@@ -210,6 +211,7 @@ class WithingsWorkouts(BaseWorkoutsTemplate):
                 event_record_service.create_detail(db, detail.model_copy(update={"record_id": created.id}))
                 processed += 1
             except Exception as e:
+                note_gap(e)
                 # Reset the session so one bad record doesn't poison the batch.
                 db.rollback()
                 log_and_capture_error(

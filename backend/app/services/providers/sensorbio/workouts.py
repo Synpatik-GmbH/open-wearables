@@ -14,6 +14,7 @@ from app.schemas.model_crud.activities import (
 )
 from app.services.event_record_service import event_record_service
 from app.services.providers.api_client import make_authenticated_request
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.structured_logging import log_structured
@@ -132,6 +133,7 @@ class SensorBioWorkouts(BaseWorkoutsTemplate):
                 if not (response.get("links") or {}).get("next"):
                     break
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",

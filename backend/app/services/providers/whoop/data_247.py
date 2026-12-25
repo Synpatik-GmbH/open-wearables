@@ -22,6 +22,7 @@ from app.schemas.model_crud.activities import (
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
 from app.services.providers.api_client import make_authenticated_request
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.whoop.coverage import RECOVERY_SERIES
@@ -137,6 +138,7 @@ class Whoop247Data(Base247DataTemplate):
                     break
 
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",
@@ -380,6 +382,7 @@ class Whoop247Data(Base247DataTemplate):
             if stored is None:
                 return None
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",
@@ -415,6 +418,7 @@ class Whoop247Data(Base247DataTemplate):
                 )
                 db.commit()
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -492,6 +496,7 @@ class Whoop247Data(Base247DataTemplate):
                     continue
                 count += 1
             except Exception as e:
+                note_gap(e, one_record=True)
                 db.rollback()
                 log_structured(
                     self.logger,
@@ -544,6 +549,7 @@ class Whoop247Data(Base247DataTemplate):
             if sleep_partial:
                 results["sleep_partial"] = 1
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger,
@@ -560,6 +566,7 @@ class Whoop247Data(Base247DataTemplate):
             if recovery_partial:
                 results["recovery_partial"] = 1
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger,
@@ -576,6 +583,7 @@ class Whoop247Data(Base247DataTemplate):
             if cycles_partial:
                 results["cycles_partial"] = 1
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger,
@@ -589,6 +597,7 @@ class Whoop247Data(Base247DataTemplate):
         try:
             results["body_measurement_samples_synced"] = self.load_and_save_body_measurement(db, user_id)
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger,
@@ -626,6 +635,7 @@ class Whoop247Data(Base247DataTemplate):
             )
             return response if isinstance(response, dict) else {}
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",
@@ -693,6 +703,7 @@ class Whoop247Data(Base247DataTemplate):
                         )
                     )
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -721,6 +732,7 @@ class Whoop247Data(Base247DataTemplate):
                         )
                     )
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -870,6 +882,7 @@ class Whoop247Data(Base247DataTemplate):
                         )
                     )
                 except Exception as e:
+                    note_gap(e, one_record=True)
                     log_structured(
                         self.logger,
                         "warning",
@@ -954,6 +967,7 @@ class Whoop247Data(Base247DataTemplate):
                     if health_score:
                         health_scores.append(health_score)
             except Exception as e:
+                note_gap(e, one_record=True)
                 db.rollback()
                 log_structured(
                     self.logger,
@@ -1129,6 +1143,7 @@ class Whoop247Data(Base247DataTemplate):
                 if strain_score:
                     health_scores.append(strain_score)
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",

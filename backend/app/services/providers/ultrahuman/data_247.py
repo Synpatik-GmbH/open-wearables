@@ -21,6 +21,7 @@ from app.schemas.model_crud.activities.event_record_detail import EventRecordDet
 from app.schemas.model_crud.activities.sleep import SleepStage
 from app.services.event_record_service import event_record_service
 from app.services.providers.api_client import make_authenticated_request
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.ultrahuman.coverage import ACTIVITY_SAMPLE_SERIES
@@ -125,6 +126,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                 )
                 raise
             # Recoverable errors - log and continue with next day
+            note_gap(e)
             log_structured(
                 self.logger,
                 "warning",
@@ -137,6 +139,7 @@ class Ultrahuman247Data(Base247DataTemplate):
             )
             return []
         except Exception as e:
+            note_gap(e)
             # Network errors and other unexpected errors - log and continue
             log_structured(
                 self.logger,
@@ -317,6 +320,7 @@ class Ultrahuman247Data(Base247DataTemplate):
             )
             return stored is not None
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",
@@ -495,6 +499,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                         )
                     )
                 except Exception as e:
+                    note_gap(e, one_record=True)
                     log_structured(
                         self.logger,
                         "warning",
@@ -585,6 +590,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                         if self.save_sleep_data(db, user_id, normalized_sleep):
                             results["sleep_sessions_synced"] += 1
                     except Exception as e:
+                        note_gap(e)
                         day_error = f"Sleep processing failed: {e}"
 
                 # 2. Process Recovery (Not saved to DB yet in this template, but logic is here)
@@ -645,6 +651,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                         activity_inserted += counts.inserted
                         activity_updated += counts.updated
                 except Exception as e:
+                    note_gap(e)
                     day_error = f"Activity samples processing failed: {e}"
 
             except HTTPException:
@@ -652,6 +659,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                 raise
 
             except Exception as e:
+                note_gap(e)
                 # Any other error processing this day
                 day_error = f"Unexpected error: {e}"
 

@@ -610,10 +610,12 @@ without a row is collected exactly as before.**
   and no later pause set it again. Only for providers that pull from `last_synced_at`
   (`ProviderCapabilities.pulls_from_cursor`; Polar asks for fixed windows). A provider whose live
   sync is set to webhook has no live pull, so nothing asks again for what a pause skipped.
-- **Complete** means that no data type failed, no request to the provider failed
-  (`failed_fetches.py` counts them in `make_authenticated_request` and Withings' own calls, because
-  most providers log a failed request and go on; a 404 is "nothing here") and the result reports no
-  gap (`*_partial`, `failed_days`, `errors`). Otherwise the mark stays and is used again after 1, 2,
+- **Complete** means that no data type failed and nothing was lost on the way. Most providers log a
+  failure to fetch, read or save and go on, so each such `except` calls `note_gap` (`pull_gaps.py`)
+  and the pull compares the count. No gap: a 404 ("nothing here"), a record that cannot be read, one
+  before the limits, one already stored. **A new `except` on a pull path that goes on has to call it
+  too**, also after an upstream merge; `test_pull_gaps.py` reads the code and names one that does not.
+  Otherwise the mark stays and is used again after 1, 2,
   4, 8, 16, 24 and 24 hours: **at most eight pulls from one mark, over a little more than three
   days**, then it is deleted with a warning. Pulls in between start at the cursor. `last_synced_at`
   moves as it always did.
@@ -636,7 +638,7 @@ without a row is collected exactly as before.**
 `test_collection_paused_file_import.py` (`tests/api/v1`), `test_collection_state_service.py`,
 `test_collection_state_migration.py`, `test_collection_limits_ingress.py` (`tests/services`),
 `test_sync_vendor_data_collection_paused.py`, `test_webhook_push_collection_paused.py`
-(`tests/tasks`). `TestWithoutAState` and `TestWithoutARow` hold that a user without a row sees no change.
+(`tests/tasks`), `test_pull_gaps.py` (`tests/providers`). `TestWithoutAState` and `TestWithoutARow` hold that a user without a row sees no change.
 
 **Deployment.** Migration `e5a2c7d94b18` before the code; both tables start empty and nothing
 changes until the route is called. Rollback is an image swap: the older code ignores the tables and

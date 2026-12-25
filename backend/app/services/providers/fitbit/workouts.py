@@ -12,6 +12,7 @@ from app.schemas.model_crud.activities import (
     EventRecordMetrics,
 )
 from app.services.event_record_service import event_record_service
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.utils.sentry_helpers import log_and_capture_error
 
@@ -175,6 +176,7 @@ class FitbitWorkouts(BaseWorkoutsTemplate):
                 detail_for_record = detail.model_copy(update={"record_id": created_record.id})
                 event_record_service.create_detail(db, detail_for_record)
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_and_capture_error(
                     e,
                     logger,

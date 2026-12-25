@@ -42,6 +42,7 @@ from app.services.providers.oura.coverage import (
     SLEEP_INTERVAL_SERIES,
     SLEEP_SCALAR_SERIES,
 )
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_raw_payload
@@ -124,6 +125,7 @@ class Oura247Data(Base247DataTemplate):
                     break
 
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",
@@ -335,6 +337,7 @@ class Oura247Data(Base247DataTemplate):
                     # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                     # which reports DataTypeFailure and holds the pull cursor.
                     raise_if_history_retriable(e)
+                    note_gap(e, one_record=True)
                     log_structured(
                         self.logger,
                         "warning",
@@ -425,6 +428,7 @@ class Oura247Data(Base247DataTemplate):
                 # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                 # which reports DataTypeFailure and holds the pull cursor.
                 raise_if_history_retriable(e)
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -576,6 +580,7 @@ class Oura247Data(Base247DataTemplate):
                         # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                         # which reports DataTypeFailure and holds the pull cursor.
                         raise_if_history_retriable(e)
+                        note_gap(e, one_record=True)
                         log_structured(
                             self.logger,
                             "warning",
@@ -802,6 +807,7 @@ class Oura247Data(Base247DataTemplate):
                 # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                 # which reports DataTypeFailure and holds the pull cursor.
                 raise_if_history_retriable(e)
+                note_gap(e)
                 db.rollback()
                 log_structured(
                     self.logger,
@@ -851,6 +857,7 @@ class Oura247Data(Base247DataTemplate):
                     # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                     # which reports DataTypeFailure and holds the pull cursor.
                     raise_if_history_retriable(e)
+                    note_gap(e, one_record=True)
                     log_structured(
                         self.logger,
                         "warning",
@@ -888,6 +895,7 @@ class Oura247Data(Base247DataTemplate):
                         # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                         # which reports DataTypeFailure and holds the pull cursor.
                         raise_if_history_retriable(e)
+                        note_gap(e, one_record=True)
                         log_structured(
                             self.logger,
                             "warning",
@@ -1031,6 +1039,7 @@ class Oura247Data(Base247DataTemplate):
                     # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                     # which reports DataTypeFailure and holds the pull cursor.
                     raise_if_history_retriable(e)
+                    note_gap(e, one_record=True)
                     log_structured(
                         self.logger,
                         "warning",
@@ -1060,6 +1069,7 @@ class Oura247Data(Base247DataTemplate):
                     # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                     # which reports DataTypeFailure and holds the pull cursor.
                     raise_if_history_retriable(e)
+                    note_gap(e, one_record=True)
                     log_structured(
                         self.logger,
                         "warning",
@@ -1136,6 +1146,7 @@ class Oura247Data(Base247DataTemplate):
                 # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                 # which reports DataTypeFailure and holds the pull cursor.
                 raise_if_history_retriable(e)
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -1176,6 +1187,7 @@ class Oura247Data(Base247DataTemplate):
                 "height": personal_info.height,
             }
         except Exception as e:
+            note_gap(e, one_record=True)
             log_structured(
                 self.logger,
                 "warning",
@@ -1294,6 +1306,7 @@ class Oura247Data(Base247DataTemplate):
                 # A retriable history error or a wh_ingress rejection reaches the dispatch loop,
                 # which reports DataTypeFailure and holds the pull cursor.
                 raise_if_history_retriable(e)
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -1383,6 +1396,7 @@ class Oura247Data(Base247DataTemplate):
             try:
                 results[data_type] = fn()
             except Exception as e:
+                note_gap(e)
                 db.rollback()
                 # A retriable history error holds the cursor, so the next pull asks for this
                 # span again; any other failure keeps the existing "nothing saved" result.

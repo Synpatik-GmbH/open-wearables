@@ -1,32 +1,40 @@
 """The pull while collection is paused for a user, and the first pulls after the pause."""
 
+import contextlib
 from collections.abc import Callable, Iterator
-from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock, patch
-from uuid import uuid4
 
 import httpx
 import pytest
 from fastapi import HTTPException
 from freezegun import freeze_time
+from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.integrations.celery.tasks.sync_vendor_data_task import sync_vendor_data
-from app.models import CollectionCatchUp, User, UserConnection
-from app.repositories import UserConnectionRepository
+from app.models import (
+    CollectionCatchUp,
+    DataPointSeries,
+    DataSource,
+    EventRecord,
+    HealthScore,
+    User,
+    UserConnection,
+)
+from app.services import event_record_service, timeseries_service
 from app.services.collection_state_service import collection_state_service
-from app.services.providers.api_client import make_authenticated_request
+from app.services.health_score_service import health_score_service
 from app.services.providers.base_strategy import ProviderCapabilities
 from app.services.providers.factory import ProviderFactory
-from app.services.providers.failed_fetches import counts_failed_fetches, failed_fetches
-from app.services.providers.withings.handlers.rpc_client import paginate, withings_request
+from app.services.providers.pull_gaps import note_gap
+from app.services.providers.withings.data_247 import Withings247Data
 from app.utils.collection_limits import CollectionLimits
 from tests.factories import CollectionCatchUpFactory, CollectionStateFactory, UserConnectionFactory, UserFactory
 
-RPC = "app.services.providers.withings.handlers.rpc_client"
 MODULE = "app.integrations.celery.tasks.sync_vendor_data_task"
 NOW = datetime.now(UTC).replace(microsecond=0)
 CURSOR = NOW - timedelta(hours=1)
@@ -338,7 +346,7 @@ class TestAfterThePause:
 
 
 class TestAnIncompletePull:
-    """Most providers log a failed request and return what they have, without saying so."""
+    """Most providers log a failure and return what they have, without saying so."""
 
     @pytest.fixture(autouse=True)
     def mark(self, db: Session, connection: UserConnection) -> None:
@@ -347,13 +355,8 @@ class TestAnIncompletePull:
 
     @staticmethod
     def _swallows(error: Exception) -> Callable[..., Any]:
-        @counts_failed_fetches
-        def fetch() -> None:
-            raise error
-
         def load(*_: object, **__: object) -> Any:
-            with suppress(type(error)):
-                fetch()
+            note_gap(error)
             return {}
 
         return load
@@ -369,21 +372,7 @@ class TestAnIncompletePull:
         assert _mark(db, connection) == (ago(days=12), 4)
         assert _cursor(db, connection) > CURSOR
 
-    @pytest.mark.parametrize(
-        "result",
-        [{"sleep_partial": 1}, {"recovery_partial": 1}, {"cycles_partial": 1}, {"failed_days": 2}, {"errors": ["x"]}],
-        ids=str,
-    )
-    def test_a_gap_the_provider_reports_keeps_the_mark(
-        self, db: Session, strategy: MagicMock, connection: UserConnection, result: dict
-    ) -> None:
-        strategy.data_247.load_and_save_all.return_value = {"sleep": 3}
-        with patch(f"{MODULE}._NON_COUNT_RESULT_KEYS", frozenset({*result})):
-            strategy.data_247.load_and_save_all.return_value |= result
-            sync_vendor_data(str(connection.user_id))
-        assert _mark(db, connection) == (ago(days=12), 4)
-
-    @pytest.mark.parametrize("result", [{"sleep": 0}, {"failed_days": 0, "sleep_partial": 0}], ids=str)
+    @pytest.mark.parametrize("result", [{"sleep": 0}, {"failed_days": 0}], ids=str)
     def test_nothing_new_and_no_data_for_a_day_are_complete(
         self, db: Session, strategy: MagicMock, connection: UserConnection, result: dict
     ) -> None:
@@ -442,29 +431,213 @@ class TestAnIncompletePull:
         assert _started(strategy) == ago(days=12)
 
 
-@pytest.mark.parametrize(("status_code", "counted"), [(500, 1), (404, 0), (200, 0)])
-def test_every_provider_request_is_counted_when_it_fails(
-    db: Session, connection: UserConnection, status_code: int, counted: int
-) -> None:
-    before = failed_fetches()
-    answer = httpx.Response(status_code, json={}, request=httpx.Request("GET", "https://provider.test"))
-    with patch.object(httpx.Client, "request", return_value=answer), suppress(HTTPException):
-        make_authenticated_request(
-            db, connection.user_id, UserConnectionRepository(), MagicMock(), "https://provider.test", "oura", "/x"
+def _iso(**delta: float) -> str:
+    return ago(**delta).isoformat()
+
+
+DAY = ago(days=5).date().isoformat()
+ACTIVITY = {"date": DAY, "timezone": "Europe/Berlin", "steps": 1234}
+CYCLE = {
+    "score_state": "SCORED",
+    "start": _iso(days=5),
+    "end": _iso(days=4),
+    "score": {"kilojoule": 8000, "strain": 10},
+}
+RUN = {"id": 7, "name": "Run", "type": "Run", "sport_type": "Run", "start_date": _iso(days=5), "elapsed_time": 1800}
+# For each provider that is pulled from the cursor: a part of the path, and one record there.
+ANSWERS: dict[str, tuple[str, Any]] = {
+    "fitbit": (
+        "/activities/list.json",
+        {"activities": [{"logId": 7, "activityName": "Run", "startTime": _iso(days=5), "duration": 1_800_000}]},
+    ),
+    "google_health": (
+        "/exercise/",
+        {"dataPoints": [{"name": "7", "exercise": {"interval": {"startTime": _iso(days=5), "endTime": _iso(days=4)}}}]},
+    ),
+    "oura": ("/heartrate", {"data": [{"bpm": 61, "timestamp": _iso(days=5)}]}),
+    "sensorbio": ("/v1/step/details", {"date": DAY, "metrics": [{"name": "Steps", "value": 1234}]}),
+    "strava": ("/athlete/activities", [RUN]),
+    "suunto": ("recovery", [{"timestamp": _iso(days=5), "entryData": {"Balance": 0.5, "StressState": 1}}]),
+    "ultrahuman": (
+        "/user_data/metrics",
+        {
+            "data": {
+                "metric_data": [
+                    {"type": "hr", "object": {"values": [{"timestamp": ago(days=5).timestamp(), "value": 61}]}}
+                ]
+            }
+        },
+    ),
+    "whoop": ("/v2/cycle", {"records": [CYCLE]}),
+    "withings": ("/v2/measure", {"status": 0, "body": {"activities": [ACTIVITY]}}),
+}
+EMPTY: dict[str, Any] = {
+    "strava": [],
+    "suunto": {"payload": []},
+    "whoop": {"records": []},
+    "withings": {"status": 0, "body": {}},
+}
+SAVES = (
+    (timeseries_service, "bulk_create_samples"),
+    (event_record_service, "create_or_merge_sleep"),
+    (event_record_service, "create_if_admitted"),
+    (health_score_service, "create"),
+    (health_score_service, "bulk_create"),
+)
+
+
+class TestTheProvidersThemselves:
+    """The real loaders, from the provider's answer to the database."""
+
+    @pytest.fixture(autouse=True)
+    def session(self, db: Session, mock_celery_app: MagicMock) -> Iterator[None]:
+        with (
+            patch(f"{MODULE}.SessionLocal") as session_local,
+            patch("app.services.providers.api_client.time.sleep"),
+            patch.object(settings, "pull_sync_lookback", None),
+            # The task cannot count Ultrahuman's list of errors and takes the pull as failed, which
+            # would hide here what its loader reports.
+            patch(f"{MODULE}._NON_COUNT_RESULT_KEYS", frozenset({"sleep_partial", "failed_days", "errors"})),
+        ):
+            session_local.return_value.__enter__.return_value = db
+            session_local.return_value.__exit__.return_value = None
+            yield
+
+    @staticmethod
+    def _connection(provider: str) -> UserConnection:
+        connection = UserConnectionFactory(
+            user=UserFactory(), provider=provider, last_synced_at=CURSOR, token_expires_at=NOW + timedelta(days=1)
         )
-    assert failed_fetches() - before == counted
+        CollectionCatchUpFactory(user_connection_id=connection.id, from_at=ago(days=12), version=4)
+        return connection
 
+    @staticmethod
+    def _pull(connection: UserConnection, *answers: Any, path: str | None = None, action: str = "getactivity") -> None:
+        """One pull. ``path`` gets the answers in turn, or the provider's record; an int is an error status."""
+        provider = connection.provider
+        asked, record = ANSWERS[provider]
+        turns = iter(answers)
 
-@pytest.mark.parametrize("call", ["request", "paginate"])
-def test_a_withings_error_inside_a_200_is_counted(call: str) -> None:
-    before = failed_fetches()
-    common = {"db": MagicMock(), "user_id": uuid4(), "connection_repo": MagicMock(), "oauth": MagicMock()}
-    asked = common | {"service_path": "/v2/sleep", "action": "get", "params": {}}
-    # The page that says there is more without saying where is an error too.
-    answer = {"status": 503} if call == "request" else {"status": 0, "body": {"series": [], "more": True}}
-    with patch(f"{RPC}.make_authenticated_request", return_value=answer), pytest.raises(HTTPException):
-        withings_request(**asked) if call == "request" else paginate(**asked, list_key="series")
-    assert failed_fetches() > before
+        def respond(**request: Any) -> httpx.Response:
+            body = EMPTY.get(provider, {})
+            if (path or asked) in request["url"] and (provider != "withings" or request["data"]["action"] == action):
+                body = next(turns, answers[-1]) if answers else record
+            code = body if isinstance(body, int) else 200
+            return httpx.Response(code, json=body, request=httpx.Request("GET", request["url"]))
+
+        with patch.object(httpx.Client, "request", side_effect=respond):
+            sync_vendor_data(str(connection.user_id))
+
+    @staticmethod
+    def _stored(db: Session, connection: UserConnection) -> int:
+        user = connection.user_id
+        samples = select(func.count()).select_from(DataPointSeries).join(DataSource).where(DataSource.user_id == user)
+        events = select(func.count()).select_from(EventRecord).join(DataSource).where(DataSource.user_id == user)
+        scores = select(func.count()).select_from(HealthScore).where(HealthScore.user_id == user)
+        return sum(db.scalar(statement) or 0 for statement in (samples, events, scores))
+
+    @pytest.mark.parametrize("provider", ANSWERS)
+    def test_a_complete_pull_ends_the_mark_also_when_all_of_it_is_stored_already(
+        self, db: Session, provider: str
+    ) -> None:
+        connection = self._connection(provider)
+        self._pull(connection)
+        stored = self._stored(db, connection)
+        assert stored > 0
+        assert _mark(db, connection) is None
+        CollectionCatchUpFactory(user_connection_id=connection.id, from_at=ago(days=12), version=5)
+        self._pull(connection)
+        assert self._stored(db, connection) == stored
+        assert _mark(db, connection) is None
+
+    @pytest.mark.parametrize("provider", ANSWERS)
+    def test_a_save_that_fails_keeps_the_mark(self, db: Session, provider: str) -> None:
+        connection = self._connection(provider)
+        with contextlib.ExitStack() as patches:
+            for service, name in SAVES:
+                patches.enter_context(
+                    patch.object(service, name, side_effect=OperationalError("INSERT", {}, Exception("gone")))
+                )
+            self._pull(connection)
+        assert _mark(db, connection) == (ago(days=12), 4)
+        # Strava lets the error out, so its pull has failed and the cursor waits as it always did.
+        assert (_cursor(db, connection) > CURSOR) is (provider != "strava")
+
+    @pytest.mark.parametrize("provider", ANSWERS)
+    def test_one_kind_of_request_that_fails_keeps_the_mark(self, db: Session, provider: str) -> None:
+        connection = self._connection(provider)
+        # Google's workouts let the error out, its sleep does not.
+        self._pull(connection, 500, path="/sleep/" if provider == "google_health" else None)
+        assert _mark(db, connection) == (ago(days=12), 4)
+        # These two only have workouts, whose first page lets the error out: a failed pull, as ever.
+        assert (_cursor(db, connection) > CURSOR) is (provider not in ("fitbit", "strava"))
+
+    @pytest.mark.parametrize(
+        ("provider", "first_page"),
+        [
+            ("whoop", {"records": [CYCLE], "next_token": "2"}),
+            ("oura", {"data": [{"bpm": 61, "timestamp": _iso(days=5)}], "next_token": "2"}),
+        ],
+        ids=["whoop", "oura"],
+    )
+    def test_a_second_page_that_fails_keeps_the_mark_and_the_first_is_stored(
+        self, db: Session, provider: str, first_page: dict
+    ) -> None:
+        connection = self._connection(provider)
+        self._pull(connection, first_page, 500)
+        assert self._stored(db, connection) > 0
+        assert _mark(db, connection) == (ago(days=12), 4)
+        assert _cursor(db, connection) > CURSOR
+
+    def test_a_night_that_is_stored_already_is_no_gap(self, db: Session) -> None:
+        connection = self._connection("withings")
+        begin = int(ago(days=5).timestamp())
+        night = {"id": 7, "startdate": begin, "enddate": begin + 28_800, "date": DAY, "timezone": "Europe/Berlin"}
+        answer = {"status": 0, "body": {"series": [night | {"data": {"deepsleepduration": 7200}}]}}
+        nights = select(func.count()).select_from(EventRecord).join(DataSource)
+        nights = nights.where(DataSource.user_id == connection.user_id)
+        self._pull(connection, answer, path="/v2/sleep", action="getsummary")
+        assert (db.scalar(nights), _mark(db, connection)) == (1, None)
+        CollectionCatchUpFactory(user_connection_id=connection.id, from_at=ago(days=12), version=5)
+        self._pull(connection, answer, path="/v2/sleep", action="getsummary")
+        assert (db.scalar(nights), _mark(db, connection)) == (1, None)
+
+    def test_a_commit_that_fails_keeps_the_mark(self, db: Session) -> None:
+        connection = self._connection("withings")
+        save = Withings247Data.save_activity
+
+        def fails_at_the_end(*args: Any) -> int:
+            save(*args)
+            raise OperationalError("COMMIT", {}, Exception("gone"))
+
+        with patch.object(Withings247Data, "save_activity", fails_at_the_end):
+            self._pull(connection)
+        assert _mark(db, connection) == (ago(days=12), 4)
+        assert _cursor(db, connection) > CURSOR
+
+    @pytest.mark.parametrize(
+        ("provider", "answer"),
+        [
+            ("withings", {"status": 0, "body": {"activities": [{"steps": "many"}]}}),
+            ("oura", {"data": [{"bpm": "many", "timestamp": _iso(days=5)}]}),
+            ("fitbit", {"activities": [{"logId": 7, "startTime": "yesterday", "duration": 1}]}),
+            ("strava", [{"id": 7}]),
+            ("whoop", {"records": [CYCLE | {"score": {"strain": "many"}}]}),
+        ],
+        ids=["withings", "oura", "fitbit", "strava", "whoop"],
+    )
+    def test_a_record_that_cannot_be_read_is_no_gap(self, db: Session, provider: str, answer: Any) -> None:
+        connection = self._connection(provider)
+        self._pull(connection, answer)
+        assert self._stored(db, connection) == 0
+        assert _mark(db, connection) is None
+
+    def test_a_record_before_the_limit_is_no_gap(self, db: Session) -> None:
+        connection = self._connection("oura")
+        CollectionStateFactory(user=db.get(User, connection.user_id), version=9, not_before=ago(days=3))
+        self._pull(connection)
+        assert self._stored(db, connection) == 0
+        assert _mark(db, connection) is None
 
 
 def test_only_polar_pulls_windows_of_its_own() -> None:

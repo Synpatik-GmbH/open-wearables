@@ -13,7 +13,6 @@ from app.config import settings
 from app.database import DbSession
 from app.integrations.redis_client import get_redis_client
 from app.repositories import UserConnectionRepository
-from app.services.providers.failed_fetches import counts_failed_fetches
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.sync_error_code import error_code
 from app.utils.structured_logging import log_structured
@@ -126,7 +125,6 @@ def _force_refresh(
         return oauth.refresh_access_token(db, user_id, connection.refresh_token).access_token
 
 
-@counts_failed_fetches
 def make_authenticated_request(
     db: DbSession,
     user_id: UUID,
