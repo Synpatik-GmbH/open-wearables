@@ -83,6 +83,17 @@ class TestMark:
         collection_state_service.clear_mark(db, connection.id, read)
         assert collection_state_service.catch_up_mark(db, connection.id) is None
 
+    def test_an_attempt_is_not_counted_on_a_mark_that_a_new_pause_has_set(self, db: Session) -> None:
+        connection = UserConnectionFactory()
+        CollectionCatchUpFactory(user_connection_id=connection.id, from_at=NOW, version=4)
+        read = collection_state_service.catch_up_mark(db, connection.id)
+        assert read is not None
+        collection_state_service.mark_refused_history(db, connection.id, datetime.now(UTC), 10)
+        collection_state_service.count_catch_up(db, connection.id, read)
+        db.expire_all()
+        mark = db.get_one(CollectionCatchUp, connection.id)
+        assert (mark.version, mark.attempts, mark.retry_at) == (10, 0, None)
+
 
 class TestLimits:
     def test_ninety_berlin_days_when_there_is_no_not_before(self) -> None:
