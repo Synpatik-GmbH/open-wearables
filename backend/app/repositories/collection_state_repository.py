@@ -1,7 +1,13 @@
-"""Statements for ``collection_state`` and ``collection_catch_up``; the service owns the transactions."""
+"""Statements for ``collection_state`` and ``collection_catch_up``; the service owns the transactions.
 
+``snapshot`` and ``mark_of`` never raise. A state that cannot be read counts as none: a fault here
+must never stop the collection of a user who is not paused.
+"""
+
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from logging import getLogger
 from uuid import UUID
 
 from sqlalchemy import BigInteger, Connection, Row, Select, delete, func, literal, select
@@ -11,6 +17,9 @@ from sqlalchemy.orm import Session
 from app.models import CollectionCatchUp, CollectionState, User, UserConnection
 from app.schemas.auth import ConnectionStatus
 from app.utils.collection_limits import CollectionLimits
+from app.utils.structured_logging import log_structured
+
+logger = getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -39,6 +48,36 @@ class CatchUpMark:
 
 
 class CollectionStateRepository:
+    def snapshot(self, db: Session, user_id: UUID | str | None) -> CollectionSnapshot | None:
+        """The user's state now. None when there is none, or when it cannot be read."""
+        try:
+            user_uuid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
+        except ValueError:
+            return None
+        return self._read(db, lambda connection: self.get(connection, user_uuid), user_id=str(user_uuid))
+
+    def mark_of(self, db: Session, connection_id: UUID) -> CatchUpMark | None:
+        return self._read(
+            db, lambda connection: self.get_mark(connection, connection_id), user_connection_id=str(connection_id)
+        )
+
+    @staticmethod
+    def _read[T](db: Session, read: Callable[[Connection], T | None], **attributes: str) -> T | None:
+        """Read in a savepoint of its own, so that a failed read leaves the caller's transaction usable."""
+        try:
+            connection = db.connection()
+            with connection.begin_nested():
+                return read(connection)
+        except Exception as e:
+            log_structured(
+                logger,
+                "error",
+                "Could not read the collection state; treated as not paused",
+                error_code=type(e).__name__,
+                **attributes,
+            )
+            return None
+
     def get(self, connection: Connection, user_id: UUID) -> CollectionSnapshot | None:
         """Takes the bare connection: a read through the session could flush the caller's pending rows."""
         row: Row | None = connection.execute(

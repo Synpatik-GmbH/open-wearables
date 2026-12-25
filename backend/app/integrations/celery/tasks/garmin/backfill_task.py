@@ -19,6 +19,7 @@ from app.integrations.celery.tasks.garmin.backfill_trigger import trigger_backfi
 from app.integrations.redis_client import get_redis_client
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.sync_status import SyncScope, SyncSource, SyncStatus
+from app.services.collection_state_service import COLLECTION_PAUSED, collection_state_service
 from app.services.providers.garmin.backfill_config import (
     BACKFILL_DATA_TYPES,
     BACKFILL_WINDOW_COUNT,
@@ -134,6 +135,8 @@ def start_full_backfill(user_id: str) -> dict[str, Any]:
     # userPermissionsChange webhook hasn't updated it yet — treat that as unknown and
     # proceed so the user doesn't get silently blocked.
     with SessionLocal() as db:
+        if collection_state_service.is_paused(db, user_id):
+            return {"status": "skipped", "reason": COLLECTION_PAUSED}
         connection_repo = UserConnectionRepository()
         connection = connection_repo.get_by_user_and_provider(db, UUID(user_id), "garmin")
         if not connection:
@@ -354,6 +357,9 @@ def trigger_next_pending_type(user_id: str) -> dict[str, Any]:
 
     Called after a webhook receives data for a type, or after a type fails.
     """
+    with SessionLocal() as db:
+        if collection_state_service.is_paused(db, user_id):
+            return {"status": "skipped", "reason": COLLECTION_PAUSED}
 
     trace_id = get_trace_id(user_id)
 

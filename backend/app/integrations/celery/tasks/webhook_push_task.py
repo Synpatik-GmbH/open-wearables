@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from app.database import SessionLocal
 from app.schemas.sync_status import SyncStatus
 from app.services import sync_status_service
+from app.services.collection_state_service import COLLECTION_PAUSED
 from app.services.providers.factory import ProviderFactory
 from app.utils.structured_logging import log_structured
 
@@ -154,7 +155,17 @@ def process_webhook_push(
             raise ValueError(f"Provider '{provider_name}' has no webhook handler")
         provider_user_id = handler.extract_user_id(payload)
         with SessionLocal() as db:
-            result = handler.process_payload(db, payload, request_trace_id)
+            due = handler.without_paused(db, payload)
+            if due is None:
+                log_structured(
+                    logger,
+                    "info",
+                    "Webhook skipped: collection is paused for this user",
+                    provider=provider_name,
+                    trace_id=request_trace_id,
+                )
+                return {"status": "skipped", "reason": COLLECTION_PAUSED}
+            result = handler.process_payload(db, due, request_trace_id)
         _emit_webhook_sync_status(provider_name, result)
         return result
     except ValueError as exc:

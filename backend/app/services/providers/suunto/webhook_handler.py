@@ -25,6 +25,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.database import DbSession
+from app.models import UserConnection
 from app.repositories import UserConnectionRepository
 from app.schemas.providers.suunto.workout_import import REQUESTED_WORKOUT_EXTENSIONS
 from app.services.providers.suunto.data_247 import Suunto247Data
@@ -139,6 +140,11 @@ class SuuntoWebhookHandler(BaseWebhookHandler):
     # ------------------------------------------------------------------
     # Async processing (called by Celery task)
     # ------------------------------------------------------------------
+
+    def _connection_of(self, db: DbSession, payload: dict[str, Any]) -> UserConnection | None:
+        """Suunto names the user by username, not by an id."""
+        username = self.extract_user_id(payload)
+        return self.connection_repo.get_by_provider_username(db, "suunto", username) if username else None
 
     def process_payload(self, db: DbSession, payload: dict[str, Any], trace_id: str) -> dict[str, Any]:
         """Process a Suunto PUSH payload synchronously.

@@ -1,0 +1,260 @@
+"""Provider messages while collection is paused for a user: acknowledged, not processed.
+
+Every door is asked twice with the same message, for a paused user and for one whose pause has
+ended, so that "nothing happened" cannot pass because the message was malformed.
+"""
+
+from collections.abc import Iterator
+from typing import Any
+from unittest.mock import patch
+from uuid import UUID
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.integrations.celery.tasks.garmin.backfill_task import start_full_backfill, trigger_next_pending_type
+from app.integrations.celery.tasks.garmin.backfill_trigger import trigger_backfill_for_type
+from app.integrations.celery.tasks.webhook_push_task import process_webhook_push
+from app.models import DataPointSeries, DataSource, EventRecord, UserConnection
+from app.schemas.auth import ConnectionStatus
+from app.services.providers.factory import ProviderFactory
+from app.services.providers.google_health.webhook_handler import GoogleWebhookHandler
+from tests.factories import CollectionStateFactory, UserConnectionFactory, UserFactory
+from tests.providers.garmin.test_garmin_push_without_active_connection import ACTIVITY, GARMIN_USER, HRV
+from tests.providers.google_health.test_google_push_without_active_connection import notification
+
+ACCOUNT = "4711"
+SKIPPED = {"status": "skipped", "reason": "collection_paused"}
+BACKFILL = "app.integrations.celery.tasks.garmin.backfill_task"
+TRIGGER = "app.integrations.celery.tasks.garmin.backfill_trigger"
+
+# One message per provider whose handler resolves a single connection.
+MESSAGES: dict[str, dict[str, Any]] = {
+    "oura": {"event_type": "create", "data_type": "daily_sleep", "object_id": "o", "user_id": ACCOUNT},
+    "whoop": {"user_id": int(ACCOUNT), "id": "w", "type": "sleep.updated", "trace_id": "t"},
+    "polar": {"event": "EXERCISE", "user_id": int(ACCOUNT), "entity_id": "p", "url": "https://polar.test/x"},
+    "suunto": {"type": "SUUNTO_247_SLEEP_CREATED", "username": ACCOUNT, "samples": []},
+    "strava": {"object_type": "activity", "object_id": 1, "aspect_type": "create", "owner_id": int(ACCOUNT)}
+    | {"subscription_id": 1, "event_time": 1},
+}
+
+
+@pytest.fixture(autouse=True)
+def session(db: Session) -> Iterator[Session]:
+    with (
+        patch("app.integrations.celery.tasks.webhook_push_task.SessionLocal") as push,
+        patch(f"{BACKFILL}.SessionLocal") as backfill,
+        patch(f"{TRIGGER}.SessionLocal") as trigger,
+    ):
+        for session_local in (push, backfill, trigger):
+            session_local.return_value.__enter__.return_value = db
+            session_local.return_value.__exit__.return_value = None
+        yield db
+
+
+def _connect(provider: str, account: str = ACCOUNT, *, paused: bool | None) -> UserConnection:
+    """``paused`` None: a user without a state."""
+    user = UserFactory()
+    if paused is not None:
+        CollectionStateFactory(user=user, paused=paused)
+    return UserConnectionFactory(
+        user=user,
+        provider=provider,
+        provider_user_id=account,
+        provider_username=account,
+        last_synced_at=None,
+        scope="HEALTH_EXPORT HISTORICAL_DATA_EXPORT",
+    )
+
+
+def _push(provider: str, payload: Any) -> dict[str, Any]:
+    return process_webhook_push.run(provider, payload, "trace")
+
+
+def _records(db: Session, connection: UserConnection) -> int:
+    sources = select(DataSource.id).where(DataSource.user_id == connection.user_id)
+    return sum(
+        db.scalar(select(func.count()).select_from(model).where(model.data_source_id.in_(sources))) or 0
+        for model in (EventRecord, DataPointSeries)
+    )
+
+
+class TestSingleConnectionProviders:
+    @pytest.mark.parametrize("provider", MESSAGES)
+    @pytest.mark.parametrize("paused", [True, False, None])
+    def test_the_handler_runs_only_when_collection_is_not_paused(self, provider: str, paused: bool | None) -> None:
+        connection = _connect(provider, paused=paused)
+        strategy = ProviderFactory().get_provider(provider)
+        answer = {"status": "ignored", "user_id": str(connection.user_id)}
+        with (
+            patch.object(strategy.webhooks, "process_payload", return_value=answer) as handler,
+            patch.object(ProviderFactory, "get_provider", return_value=strategy),
+        ):
+            result = _push(provider, MESSAGES[provider])
+        if paused:
+            assert result == SKIPPED
+            handler.assert_not_called()
+        else:
+            assert result == answer
+            assert handler.call_args.args[1] is MESSAGES[provider]
+
+    def test_a_message_for_nobody_reaches_the_handler(self) -> None:
+        _connect("oura", paused=True)
+        assert _push("oura", MESSAGES["oura"] | {"user_id": "someone-else"})["status"] == "user_not_found"
+
+    def test_a_message_without_a_user_reaches_the_handler(self) -> None:
+        _connect("polar", paused=True)
+        assert _push("polar", {"event": "PING"}) == {"status": "ignored", "reason": "ping"}
+
+    def test_a_strava_deauthorization_is_processed(self, db: Session) -> None:
+        connection = _connect("strava", paused=True)
+        event = MESSAGES["strava"] | {
+            "object_type": "athlete",
+            "aspect_type": "update",
+            "updates": {"authorized": "false"},
+        }
+        assert _push("strava", event)["status"] == "ignored"
+        assert _push("strava", event | {"aspect_type": "delete"})["status"] == "deauthorized"
+        db.refresh(connection)
+        assert connection.status == ConnectionStatus.REVOKED
+
+
+class TestGoogle:
+    def test_only_the_paused_users_notifications_leave_the_batch(self, db: Session) -> None:
+        paused = _connect("google_health", "paused", paused=True)
+        resumed = _connect("google_health", "resumed", paused=False)
+        batch = [
+            {"data": item["data"] | {"healthUserId": account}}
+            for account in ("paused", "resumed", "nobody")
+            for item in notification("steps")
+        ]
+        with patch.object(GoogleWebhookHandler, "_fetch_and_save", return_value=0) as fetch:
+            result = _push("google_health", batch)
+        assert [call.args[1] for call in fetch.call_args_list] == [resumed.user_id]
+        assert [r["status"] for r in result["results"]] == ["processed", "user_not_found"]
+        db.refresh(paused)
+        db.refresh(resumed)
+        # The cursor of a paused user must not pass the days that were not fetched.
+        assert paused.last_synced_at is None
+        assert resumed.last_synced_at is not None
+
+    @pytest.mark.parametrize("shape", [list, lambda items: items[0]], ids=["batch", "single object"])
+    def test_nothing_left_is_skipped(self, shape: Any) -> None:
+        _connect("google_health", "paused", paused=True)
+        items = [{"data": item["data"] | {"healthUserId": "paused"}} for item in notification("sleep")]
+        with patch.object(GoogleWebhookHandler, "_fetch_and_save", return_value=0) as fetch:
+            assert _push("google_health", shape(items)) == SKIPPED
+        fetch.assert_not_called()
+
+
+class TestWithings:
+    DATA = {"userid": ACCOUNT, "appli": 1, "startdate": 1_700_000_000, "enddate": 1_700_003_600}
+
+    @pytest.fixture
+    def strategy(self) -> Iterator[Any]:
+        strategy = ProviderFactory().get_provider("withings")
+        with (
+            patch.object(strategy.webhooks, "_live_sync_mode_allows_webhook", return_value=True),
+            patch.object(strategy.webhooks, "_fetch_domain", return_value=1),
+            patch.object(ProviderFactory, "get_provider", return_value=strategy),
+        ):
+            yield strategy
+
+    def test_each_linked_user_is_asked_for(self, strategy: Any) -> None:
+        _connect("withings", paused=True)
+        resumed = _connect("withings", paused=False)
+        assert _push("withings", self.DATA)["user_ids"] == [str(resumed.user_id)]
+        assert [call.args[1] for call in strategy.webhooks._fetch_domain.call_args_list] == [resumed.user_id]
+
+    def test_only_paused_users_is_skipped(self, strategy: Any) -> None:
+        _connect("withings", paused=True)
+        assert _push("withings", self.DATA) == SKIPPED
+        strategy.webhooks._fetch_domain.assert_not_called()
+
+    def test_lost_access_is_processed(self, db: Session, strategy: Any) -> None:
+        connection = _connect("withings", paused=True)
+        assert _push("withings", {"userid": ACCOUNT, "appli": 46, "action": "unlink"})["status"] == "revoked"
+        db.refresh(connection)
+        assert connection.status == ConnectionStatus.REVOKED
+
+
+class TestGarmin:
+    @pytest.mark.parametrize("payload", [HRV, ACTIVITY], ids=["wellness", "activity"])
+    @pytest.mark.parametrize("paused_first", [True, False])
+    def test_the_other_user_of_the_account_is_unaffected(
+        self, db: Session, payload: dict[str, Any], paused_first: bool
+    ) -> None:
+        pair = [_connect("garmin", GARMIN_USER, paused=state) for state in (paused_first, not paused_first)]
+        paused, resumed = pair if paused_first else reversed(pair)
+        with patch("app.services.providers.garmin.webhook_handler.mark_type_success", return_value=False) as mark:
+            result = _push("garmin", payload)
+        assert result["errors"] == []
+        assert _records(db, paused) == 0
+        assert _records(db, resumed) > 0
+        db.refresh(paused)
+        db.refresh(resumed)
+        assert paused.last_synced_at is None
+        assert resumed.last_synced_at is not None
+        assert {call.args[0] for call in mark.call_args_list} == {str(resumed.user_id)}
+
+    @pytest.mark.parametrize("payload", [HRV, ACTIVITY], ids=["wellness", "activity"])
+    def test_only_a_paused_user_is_acknowledged_without_an_error(self, db: Session, payload: dict[str, Any]) -> None:
+        paused = _connect("garmin", GARMIN_USER, paused=True)
+        result = _push("garmin", payload)
+        assert (result["saved"], result["errors"]) == (0, [])
+        assert _records(db, paused) == 0
+        if payload is ACTIVITY:
+            assert [(r["status"], r["reason"]) for r in result["activities"]] == [("skipped", "collection_paused")]
+
+    def test_permission_changes_and_deregistrations_are_processed(self, db: Session) -> None:
+        connection = _connect("garmin", GARMIN_USER, paused=True)
+        change = {"userId": GARMIN_USER, "permissions": ["HEALTH_EXPORT"], "changeTimeInSeconds": 1}
+        _push("garmin", {"userPermissionsChange": [change]})
+        db.refresh(connection)
+        assert connection.scope == "HEALTH_EXPORT"
+        _push("garmin", {"deregistrations": [{"userId": GARMIN_USER}]})
+        db.refresh(connection)
+        assert connection.status == ConnectionStatus.REVOKED
+
+
+class TestGarminBackfill:
+    @pytest.fixture
+    def user_id(self) -> UUID:
+        return _connect("garmin", GARMIN_USER, paused=True).user_id
+
+    def test_start_does_nothing(self, user_id: UUID) -> None:
+        with patch(f"{BACKFILL}.acquire_backfill_lock") as lock:
+            assert start_full_backfill(str(user_id)) == SKIPPED
+        lock.assert_not_called()
+
+    def test_the_next_type_is_not_triggered(self, user_id: UUID) -> None:
+        with (
+            patch(f"{BACKFILL}.get_pending_types", return_value=["sleeps"]) as pending,
+            patch(f"{BACKFILL}.trigger_backfill_for_type") as trigger,
+        ):
+            assert trigger_next_pending_type(str(user_id)) == SKIPPED
+        pending.assert_not_called()
+        trigger.apply_async.assert_not_called()
+
+    def test_a_queued_type_asks_garmin_for_nothing(self, user_id: UUID) -> None:
+        with (
+            patch(f"{TRIGGER}.GarminBackfillService") as service,
+            patch(f"{TRIGGER}.set_type_trace_id") as state,
+        ):
+            assert trigger_backfill_for_type(str(user_id), "sleeps") == SKIPPED
+        service.assert_not_called()
+        state.assert_not_called()
+
+    def test_after_the_pause_all_three_go_on(self) -> None:
+        user_id = str(_connect("garmin", GARMIN_USER, paused=False).user_id)
+        with (
+            patch(f"{BACKFILL}.trigger_backfill_for_type"),
+            patch(f"{TRIGGER}.set_type_trace_id", side_effect=InterruptedError) as state,
+        ):
+            assert start_full_backfill(user_id)["status"] == "started"
+            with patch(f"{BACKFILL}.get_pending_types", return_value=["sleeps"]):
+                assert trigger_next_pending_type(user_id) != SKIPPED
+            with pytest.raises(InterruptedError):
+                trigger_backfill_for_type(user_id, "sleeps")
+        state.assert_called_once()

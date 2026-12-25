@@ -1,25 +1,17 @@
 """Collection paused for a user: the one place every way in asks.
 
-A state that is missing or cannot be read counts as not paused and without limits: a fault here
-must never stop the collection of a user who is not paused.
+A state that is missing or cannot be read counts as not paused and without limits (see the repository).
 """
 
-from collections.abc import Callable
 from datetime import datetime
-from logging import getLogger
 from uuid import UUID
 
 from fastapi import HTTPException, status
-from sqlalchemy import Connection
 from sqlalchemy.orm import Session
 
 from app.repositories.collection_state_repository import CatchUpMark, CollectionSnapshot, CollectionStateRepository
 from app.schemas.collection_state import CollectionStateWrite
-from app.services.sync_error_code import error_code
 from app.utils.collection_limits import CollectionLimits
-from app.utils.structured_logging import log_structured
-
-logger = getLogger(__name__)
 
 # What a way in that answers with a reason says while collection is paused.
 COLLECTION_PAUSED = "collection_paused"
@@ -57,11 +49,7 @@ class CollectionStateService:
 
     def snapshot(self, db: Session, user_id: UUID | str | None) -> CollectionSnapshot | None:
         """The user's state now. None when there is none, or when it cannot be read."""
-        try:
-            user_uuid = user_id if isinstance(user_id, UUID) else UUID(str(user_id))
-        except ValueError:
-            return None
-        return self._read(db, lambda connection: self.repo.get(connection, user_uuid), user_id=str(user_uuid))
+        return self.repo.snapshot(db, user_id)
 
     def is_paused(self, db: Session, user_id: UUID | str | None) -> bool:
         snapshot = self.snapshot(db, user_id)
@@ -78,9 +66,7 @@ class CollectionStateService:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=COLLECTION_PAUSED_DETAIL)
 
     def catch_up_mark(self, db: Session, connection_id: UUID) -> CatchUpMark | None:
-        return self._read(
-            db, lambda connection: self.repo.get_mark(connection, connection_id), user_connection_id=str(connection_id)
-        )
+        return self.repo.mark_of(db, connection_id)
 
     def mark_refused_connect_pull(self, db: Session, connection_id: UUID, from_at: datetime, version: int) -> None:
         """Remember what the pull at connect would have asked for, for the first pull after the pause."""
@@ -91,23 +77,6 @@ class CollectionStateService:
         """The pull that ``mark`` was read for succeeded. A mark set again since then stays."""
         self.repo.delete_mark(db, connection_id, mark.version)
         db.commit()
-
-    @staticmethod
-    def _read[T](db: Session, read: Callable[[Connection], T | None], **attributes: str) -> T | None:
-        """Read in a savepoint of its own, so that a failed read leaves the caller's transaction usable."""
-        try:
-            connection = db.connection()
-            with connection.begin_nested():
-                return read(connection)
-        except Exception as e:
-            log_structured(
-                logger,
-                "error",
-                "Could not read the collection state; treated as not paused",
-                error_code=error_code(e),
-                **attributes,
-            )
-            return None
 
 
 collection_state_service = CollectionStateService()

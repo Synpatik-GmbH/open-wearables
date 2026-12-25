@@ -211,6 +211,11 @@ class GarminWebhookHandler(BaseWebhookHandler):
 
         return {"status": "accepted"}
 
+    def without_paused(self, db: DbSession, payload: dict[str, Any]) -> dict[str, Any]:
+        """Left to the handlers of each type: an account can be linked to several users, and lost
+        access and changed permissions, which come in the same payload, are processed."""
+        return payload
+
     def process_payload(self, db: DbSession, payload: dict[str, Any], trace_id: str) -> dict[str, Any]:
         """Process a Garmin PUSH payload synchronously.
 

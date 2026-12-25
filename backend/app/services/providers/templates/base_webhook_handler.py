@@ -41,6 +41,9 @@ from typing import Any
 from fastapi import HTTPException, Request
 
 from app.database import DbSession
+from app.models import UserConnection
+from app.repositories.user_connection_repository import UserConnectionRepository
+from app.services.collection_state_service import collection_state_service
 from app.utils.structured_logging import log_structured
 
 
@@ -166,6 +169,25 @@ class BaseWebhookHandler(ABC):
     # ------------------------------------------------------------------
     # Async processing (webhook_stream providers only)
     # ------------------------------------------------------------------
+
+    def without_paused(self, db: DbSession, payload: Any) -> Any | None:
+        """The payload without what is about users whose collection is paused; None when nothing is left.
+
+        Asked by the ``process_webhook_push`` Celery task before ``process_payload``. Override it
+        where a payload can be about several users, or is about the connection and not about data:
+        lost access and changed permissions are processed during a pause too.
+        """
+        connection = self._connection_of(db, payload)
+        if connection is not None and collection_state_service.is_paused(db, connection.user_id):
+            return None
+        return payload
+
+    def _connection_of(self, db: DbSession, payload: Any) -> UserConnection | None:
+        """The connection ``process_payload`` would resolve the payload to."""
+        provider_user_id = self.extract_user_id(payload)
+        if not provider_user_id:
+            return None
+        return UserConnectionRepository().get_by_provider_user_id(db, self.provider_name, provider_user_id)
 
     def process_payload(self, db: DbSession, payload: Any, trace_id: str) -> dict[str, Any]:
         """Process a previously-enqueued webhook payload.

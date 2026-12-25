@@ -5,12 +5,14 @@ Supports both PUSH (inline records) and PING (callbackURL) per notification.
 """
 
 import logging
+from functools import cache
 from typing import Any
 from uuid import UUID
 
 from app.database import DbSession
 from app.repositories import UserConnectionRepository
 from app.schemas.sync_status import SyncSource, SyncStatus
+from app.services.collection_state_service import collection_state_service
 from app.services.providers.garmin.backfill_state import get_trace_id
 from app.services.providers.garmin.data_247 import Garmin247Data
 from app.services.sync_status_service import emit_sync_completed, new_run_id
@@ -48,6 +50,10 @@ def process_wellness_items(
     # Maps secondary user_id → primary user_id for LINKED_ACCOUNT events.
     secondary_primary: dict[UUID, UUID] = {}
 
+    @cache  # A payload can carry many notifications for the same few users.
+    def is_paused(user_id: UUID) -> bool:
+        return collection_state_service.is_paused(db, user_id)
+
     for notification in notifications:
         garmin_user_id: str | None = notification.get("userId")
         if not garmin_user_id:
@@ -79,6 +85,10 @@ def process_wellness_items(
         if "callbackURL" in notification and summary_type != "activityFiles":
             # PING not supported; Garmin must be configured for PUSH-only delivery.
             # Exception: activityFiles always carries a callbackURL for FIT download.
+            continue
+
+        connections = [c for c in connections if not is_paused(c.user_id)]
+        if not connections:
             continue
 
         primary_user_id = connections[0].user_id

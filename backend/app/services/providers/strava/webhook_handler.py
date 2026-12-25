@@ -216,6 +216,10 @@ class StravaWebhookHandler(BaseWebhookHandler):
         )
         return {"status": "deauthorized", "strava_athlete_id": owner_id}
 
+    def without_paused(self, db: DbSession, payload: dict[str, Any]) -> dict[str, Any] | None:
+        """An athlete event is about the connection (deauthorization), not about data."""
+        return payload if payload.get("object_type") == "athlete" else super().without_paused(db, payload)
+
     def process_payload(self, db: DbSession, payload: dict[str, Any], trace_id: str) -> dict[str, Any]:
         """Process a Strava notify-only payload.
 

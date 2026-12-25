@@ -17,6 +17,7 @@ from app.integrations.redis_client import get_redis_client
 from app.models import User
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.repositories.user_repository import UserRepository
+from app.services.collection_state_service import COLLECTION_PAUSED, collection_state_service
 from app.services.providers.garmin.backfill_config import (
     ACTIVITY_API_TYPES,
     BACKFILL_DATA_TYPES,
@@ -68,6 +69,10 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
             error=str(e),
         )
         return {"error": f"Invalid user_id: {e}"}
+
+    with SessionLocal() as db:
+        if collection_state_service.is_paused(db, user_uuid):
+            return {"status": "skipped", "reason": COLLECTION_PAUSED}
 
     trace_id = get_trace_id(user_id)
     type_trace_id = set_type_trace_id(user_id, data_type)

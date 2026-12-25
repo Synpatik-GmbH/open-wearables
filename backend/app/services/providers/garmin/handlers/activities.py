@@ -15,6 +15,7 @@ from app.database import DbSession
 from app.repositories import UserConnectionRepository
 from app.schemas.providers.garmin import ActivityJSON as GarminActivityJSON
 from app.schemas.sync_status import SyncSource, SyncStatus
+from app.services.collection_state_service import COLLECTION_PAUSED, collection_state_service
 from app.services.providers.garmin.backfill_state import get_trace_id
 from app.services.providers.garmin.workouts import GarminWorkouts
 from app.services.sync_status_service import emit_sync_completed, new_run_id
@@ -67,6 +68,15 @@ def process_activity_notification(
         # PING not supported; Garmin must be configured for PUSH-only delivery.
         return [{**base_result, "status": "skipped"} for _ in connections]
 
+    paused_ids = {c.user_id for c in connections if collection_state_service.is_paused(db, c.user_id)}
+    results: list[dict[str, Any]] = [
+        {**base_result, "internal_user_id": str(user_id), "status": "skipped", "reason": COLLECTION_PAUSED}
+        for user_id in paused_ids
+    ]
+    connections = [c for c in connections if c.user_id not in paused_ids]
+    if not connections:
+        return results
+
     # Parse activity data once — reused for every linked profile.
     try:
         activity = GarminActivityJSON(**notification)
@@ -81,10 +91,9 @@ def process_activity_notification(
             error=str(e),
         )
         err_result = {**base_result, "status": "validation_error", "error": f"Invalid activity data: {e}"}
-        return [err_result for _ in connections]
+        return results + [err_result for _ in connections]
 
     primary_user_id: UUID = connections[0].user_id
-    results: list[dict[str, Any]] = []
 
     for i, connection in enumerate(connections):
         internal_user_id = connection.user_id

@@ -16,7 +16,8 @@ from sqlalchemy.orm import Session
 from app.models import PolarRegistration, User, WearableHistorySource
 from app.services.collection_state_service import COLLECTION_PAUSED_DETAIL
 from app.services.providers.polar.data_247 import Polar247Data
-from tests.factories import CollectionStateFactory, UserConnectionFactory
+from app.services.sdk_token_service import create_sdk_user_token
+from tests.factories import CollectionStateFactory, UserConnectionFactory, UserFactory
 from tests.providers.polar.test_polar_no_lost_nights import FakePolar
 
 SDK_BODY = {
@@ -72,9 +73,6 @@ class TestPhoneUpload:
         assert self._sync(client, paused.id, api_key_header, "nothing").status_code == 400
 
     def test_a_token_for_someone_else_is_still_a_403(self, client: TestClient, db: Session, paused: User) -> None:
-        from app.services.sdk_token_service import create_sdk_user_token  # noqa: PLC0415
-        from tests.factories import UserFactory  # noqa: PLC0415
-
         token = create_sdk_user_token("app", str(UserFactory().id))
         assert self._sync(client, paused.id, {"Authorization": f"Bearer {token}"}).status_code == 403
 
