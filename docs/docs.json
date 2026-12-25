@@ -140,6 +140,7 @@
             "group": "Developer Guides",
             "pages": [
               "dev-guides/integration-guide",
+              "dev-guides/pause-collection",
               "dev-guides/how-to-add-new-provider",
               "dev-guides/data-migrations",
               "dev-guides/pseudonymise-svix-user-channels",

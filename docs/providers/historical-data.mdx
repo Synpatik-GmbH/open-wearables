@@ -22,6 +22,10 @@ In v0.7 and below, Open Wearables runs a historical sync automatically when a us
 To control the range yourself, set `HISTORICAL_SYNC_ON_CONNECT=false` and call `POST /api/v1/providers/{provider}/users/{user_id}/sync/historical` explicitly, where `days` defaults to 90 and is capped at 365. See [Historical Backfill](/dev-guides/integration-guide#step-3-historical-backfill-automatic) in the Integration Guide for the full flow.
 </Info>
 
+<Note>
+While [collection is paused](/dev-guides/pause-collection) for a user, `/sync/historical` answers `409`. A user with a collection state gets nothing older than 90 days, whatever range you request.
+</Note>
+
 ## Maximum Historical Range
 
 **Max range** is the furthest point in the past from which a provider allows historical data to be backfilled.

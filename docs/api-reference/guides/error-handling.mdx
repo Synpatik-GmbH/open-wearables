@@ -124,6 +124,18 @@ X-Open-Wearables-API-Key: YOUR_API_KEY
 
 **Solution:** Use lowercase provider names: `garmin`, `polar`, `suunto`, `apple`.
 
+### Collection Paused
+
+```json
+{
+  "detail": "Collection is paused for this user"
+}
+```
+
+**Cause:** Collection is paused for this user. Syncs, live workout requests and file imports answer `409`. Phone uploads to `POST /api/v1/sdk/users/{user_id}/sync` answer `503`, so that the phone keeps the data.
+
+**Solution:** Resume collection before you repeat a `409`. After a `503`, keep the data and send it again later. See [Pause Data Collection](/dev-guides/pause-collection).
+
 ---
 
 ## Validation Errors
@@ -157,7 +169,7 @@ X-Open-Wearables-API-Key: YOUR_API_KEY
 
 ### SDK Sync Payloads (Async Validation)
 
-`POST /api/v1/sdk/users/{user_id}/sync` returns **202 Accepted** immediately and validates/imports the payload in a background worker. A malformed record does **not** produce a synchronous `400`/`422` — validation failures are surfaced via the batch's sync status (and internal error reporting), not the HTTP response. The endpoint returns `400` only for an unsupported `provider`.
+`POST /api/v1/sdk/users/{user_id}/sync` returns **202 Accepted** immediately and validates/imports the payload in a background worker. A malformed record does **not** produce a synchronous `400`/`422` — validation failures are surfaced via the batch's sync status (and internal error reporting), not the HTTP response. The endpoint returns `400` only for an unsupported `provider`. It returns `503` when the batch cannot be accepted now, also while [collection is paused](/dev-guides/pause-collection) for the user: keep the batch and send it again.
 
 ---
 
@@ -186,5 +198,7 @@ X-Open-Wearables-API-Key: YOUR_API_KEY
 | 400 | Bad Request | Invalid parameters, validation errors |
 | 401 | Unauthorized | Missing or invalid authentication |
 | 404 | Not Found | Resource doesn't exist |
+| 409 | Conflict | Collection is paused for the user |
 | 422 | Unprocessable | Request body validation failed |
 | 500 | Server Error | Internal error (please report) |
+| 503 | Unavailable | Temporary outage, or a phone upload while collection is paused; keep the data and retry |

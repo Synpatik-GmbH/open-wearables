@@ -94,6 +94,10 @@ The SDK uses a secure token-based authentication flow that keeps your App creden
   **Never embed your `app_id` / `app_secret` in your mobile app.** Always generate access tokens on your backend and pass only the tokens to the mobile SDK.
 </Warning>
 
+## When collection is paused
+
+While [collection is paused](/dev-guides/pause-collection) for a user, `POST /api/v1/sdk/users/{user_id}/sync` answers `503` with `"Collection is paused for this user"` and stores nothing. It is a `503` so that the client keeps the batch and sends it again later. If you upload without the SDK, do the same: keep the data, and retry with an increasing delay.
+
 ## Disconnecting
 
 `signOut()` only clears the credentials stored on the device. It makes no network call, so on its own the backend never learns the user left: the connection stays `active` behind a plausible `last_synced_at` and is indistinguishable from a healthy one.

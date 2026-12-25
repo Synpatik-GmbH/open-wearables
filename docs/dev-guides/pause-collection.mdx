@@ -1,0 +1,100 @@
+---
+title: "Pause Data Collection"
+sidebarTitle: "Pause Collection"
+description: "Pause and resume the collection of one user's health data without disconnecting their providers: the collection state endpoint, its version rule, and what each way in answers."
+keywords: ["pause data collection", "resume sync", "collection state", "stop wearable sync", "open wearables pause user"]
+"og:title": "Pause Data Collection | Open Wearables"
+"og:description": "Pause and resume the collection of one user's health data without disconnecting their providers."
+"og:url": "https://docs.openwearables.io/dev-guides/pause-collection"
+"og:type": "article"
+"twitter:title": "Pause Data Collection | Open Wearables"
+"twitter:description": "Pause and resume the collection of one user's health data without disconnecting their providers."
+"twitter:card": "summary_large_image"
+---
+
+You can pause the collection of one user's data and resume it later. Connections, tokens and provider registrations stay as they are, so the user does not have to connect again. Data that is already stored can still be read.
+
+A user for whom you never set a collection state is not affected by anything on this page.
+
+## Set the collection state
+
+```bash
+curl -X PUT "http://localhost:8000/api/v1/users/{user_id}/collection-state" \
+  -H "X-Open-Wearables-API-Key: YOUR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "version": 1767600000000,
+    "paused_from": "2027-01-05T08:00:00Z",
+    "paused_until": "2027-02-04T08:00:00Z",
+    "not_before": null
+  }'
+```
+
+The body is always the whole state. All four fields are required; send `null` for a time that does not apply.
+
+| Field | Meaning |
+|-------|---------|
+| `version` | Orders your writes. An integer of 0 or more. |
+| `paused_from` | When the pause began. The first pull after the pause goes back to it. |
+| `paused_until` | When the pause ends by itself. This field alone decides whether collection is paused now. |
+| `not_before` | Nothing that begins before this time is taken in, during or after a pause. |
+
+`paused_from` and `paused_until` are set together, or both `null`. Times need a UTC offset.
+
+To resume, send a higher `version` with `paused_from` and `paused_until` set to `null`. To make a pause longer, send a higher `version` with a later `paused_until`.
+
+### The version rule
+
+The state is stored only if its `version` is **higher** than the stored one. The response is always `200` with the version that is stored now:
+
+```json
+{
+  "version": 1767600000000
+}
+```
+
+- If it equals the version you sent, your state is stored, or was already.
+- If it is higher, a newer state was kept and yours was ignored.
+
+You can therefore repeat a request after a timeout, and requests that arrive out of order do no harm. Never use one version for two different states: the second would be ignored although the response shows its version. A timestamp in milliseconds or a counter works well.
+
+| Status | Cause |
+|--------|-------|
+| `404` | The user does not exist |
+| `422` | A field is missing, only one end of the pause is set, or a time has no UTC offset |
+
+## While collection is paused
+
+| Request or source | What happens |
+|-------------------|--------------|
+| `POST /api/v1/providers/{provider}/users/{user_id}/sync` and `/sync/historical` | `409` |
+| `GET /api/v1/providers/{provider}/users/{user_id}/workouts` and `/workouts/{workout_id}` | `409` |
+| Apple Health XML import: presigned URL, multipart `create`, `sign` and `complete`, and direct upload | `409`. `multipart/abort` still works. |
+| `POST /api/v1/sdk/users/{user_id}/sync` (phone uploads) | `503`, before anything is stored |
+| `POST /api/v1/providers/polar/users/{user_id}/sync/last-night` | `200` with `"outcome": "refused"` and `"reason": "collection_paused"` |
+| Scheduled pulls | Skipped |
+| Provider webhooks | Acknowledged and not processed. Deletions, lost access and changed permissions are processed. |
+
+The `409` and the `503` carry the same detail:
+
+```json
+{
+  "detail": "Collection is paused for this user"
+}
+```
+
+Phone uploads answer `503` and not `409` so that the phone keeps the data and sends it again later. Do not treat this `503` as a permanent failure, and do not discard the batch.
+
+<Note>
+Data accepted **before** the pause is still processed, including automatic retries. Nothing that arrives **during** the pause is taken in.
+</Note>
+
+## After the pause
+
+- The first scheduled pull of each connection goes back to where the pause began, or to the start of a historical sync that was refused during it. If that pull is incomplete, it is tried again up to seven times, over a little more than three days. Polar is always asked for its own fixed windows instead.
+- Phones send what they kept.
+- Nothing older than 90 days is taken in, and nothing from before `not_before`. This applies to every user with a collection state, also after the pause.
+
+<Warning>
+A provider whose `live_sync_mode` is `webhook` has no scheduled pull. What it sent during the pause is not fetched again; request it with `/sync/historical`.
+</Warning>

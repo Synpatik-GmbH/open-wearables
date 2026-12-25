@@ -593,6 +593,14 @@ connection), both empty. **A user without a row is collected exactly as before.*
 | phone upload | 503 before anything is written, so the phone keeps the data |
 | file import | 409, abort stays open; the storage message is acknowledged and the upload marked `failed` |
 
+- **Data accepted before a pause is still processed, retries included; nothing that arrives during it
+  is taken in.** So the workers do not ask again. Accepted means: the route answered an import or
+  a phone upload with success or, with `APPLE_XML_UPLOAD_COMPLETION_MODE=sns`, the first storage
+  message for the file arrived (that answer to `multipart/complete` only says the file is stored).
+  A storage message that comes again during the pause changes nothing for an import accepted before.
+  `TestAcceptedBeforeThePause` holds this for each way in.
+- A state or mark that cannot be read, and a stopped backfill run that cannot be closed, are
+  reported with `log_and_capture_error`.
 - **Afterwards:** the first live pull starts at the mark (`from_at`), never before 00:00
   Europe/Berlin 90 days ago nor before `not_before`, and deletes the mark only if it was complete
   and no later pause set it again. Only for providers that pull from `last_synced_at`
@@ -617,6 +625,8 @@ connection), both empty. **A user without a row is collected exactly as before.*
 - **Known limit: an uploaded file that was not imported.** It is deleted as after a failed import,
   by `delete_processed_files`, once the user's Apple source is past its first week. A user without
   an Apple source keeps the file until there is one, as today.
+
+**API documentation.** `docs/dev-guides/pause-collection.mdx`, with the answers in the error, import, history and SDK pages.
 
 **Tests.** `test_collection_state.py`, `test_collection_paused_routes.py`,
 `test_collection_paused_file_import.py` (`tests/api/v1`), `test_collection_state_service.py`,
