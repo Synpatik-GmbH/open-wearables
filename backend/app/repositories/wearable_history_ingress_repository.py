@@ -34,19 +34,6 @@ NIGHT_PHYSIOLOGY = frozenset(
     )
 )
 
-# Values for a whole day that their provider's save path does not flag ``is_daily_total``, because
-# they are not sums. ``recorded_at`` is the day, not a moment in it.
-WHOLE_DAY_SERIES = frozenset(
-    (
-        ("garmin", "resting_heart_rate"),
-        ("google_health", "google_hrv_rmssd_daily"),
-        ("google_health", "respiratory_rate"),
-        ("google_health", "resting_heart_rate"),
-        ("polar", "heart_rate_variability_rmssd"),
-        ("polar", "resting_heart_rate"),
-    )
-)
-
 
 class WearableHistoryIngressRepository:
     """One source lock and current cutoff for each ingestion operation."""
@@ -299,9 +286,7 @@ class WearableHistoryIngressRepository:
         limits = self.limits(sample)
         if limits is None:
             return True
-        if getattr(sample, "is_daily_total", None) is True or (
-            (self._provider_of(sample), self.series_code(sample)) in WHOLE_DAY_SERIES
-        ):
+        if getattr(sample, "is_daily_total", None) is True or getattr(sample, "is_whole_day", False):
             return limits.admits_whole_day(whole_day_date(sample.recorded_at, sample.zone_offset))
         return limits.admits_instant(sample.recorded_at)
 
@@ -316,15 +301,12 @@ class WearableHistoryIngressRepository:
         parent = self.db.get(EventRecord, score.event_record_id) if score.event_record_id else None
         if parent is not None:
             return limits.admits_instant(parent.start_datetime)
+        if score.is_whole_day:
+            return limits.admits_whole_day(whole_day_date(score.recorded_at, score.zone_offset))
         recorded_at = as_utc(score.recorded_at)
         if recorded_at.time() == time.min:
             return limits.admits_whole_day(recorded_at.date())
         return limits.admits_instant(recorded_at)
-
-    @staticmethod
-    def _provider_of(sample: Any) -> str | None:
-        provider = getattr(sample, "provider", None) or ProviderName.from_source_string(getattr(sample, "source", None))
-        return getattr(provider, "value", provider)
 
     def filter_events(self, records: list[Any]) -> list[Any]:
         # Before the nights are observed: a night that is not taken in is no evidence either.

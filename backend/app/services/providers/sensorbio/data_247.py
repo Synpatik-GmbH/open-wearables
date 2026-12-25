@@ -375,6 +375,7 @@ class SensorBio247Data(Base247DataTemplate):
                     recorded_at=timestamp,
                     value=Decimal(str(value)),
                     series_type=series_type,
+                    is_whole_day=True,
                 )
             )
 

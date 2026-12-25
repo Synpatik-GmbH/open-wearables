@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session
 
 from app.models import DataPointSeries, DataSource, EventRecord, HealthScore, User
 from app.repositories import DataPointSeriesRepository
-from app.repositories.wearable_history_ingress_repository import WHOLE_DAY_SERIES
 from app.repositories.wearable_history_repository import WearableHistoryRepository
 from app.schemas.enums import HealthScoreCategory, ProviderName, SeriesType
 from app.schemas.model_crud.activities import (
@@ -32,6 +31,7 @@ from app.schemas.providers.mobile_sdk import SleepRecord, SleepState, SleepState
 from app.services.apple.apple_xml.wearable_history_filter import PrestartSkipper
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
+from app.services.providers.factory import ProviderFactory
 from app.services.sdk.import_service import import_service
 from app.services.sdk.sleep_service import finish_sleep, load_sleep_state, save_sleep_state
 from app.services.sdk.wearable_history import sanitize_sdk_payload
@@ -199,16 +199,13 @@ class TestSamples:
         assert _count(db, DataPointSeries, user) == int(kept)
         assert _count(db, DataPointSeries, plain) == 1
 
-    @pytest.mark.parametrize(
-        ("provider", "series", "fields"),
-        [("oura", "steps", {"is_daily_total": True}), *((p, s, {}) for p, s in sorted(WHOLE_DAY_SERIES))],
-    )
+    @pytest.mark.parametrize("fields", [{"is_daily_total": True}, {"is_whole_day": True}], ids=str)
     @pytest.mark.parametrize(("day", "kept"), [(-1, False), (0, True)], ids=["day before", "same day"])
     def test_a_whole_day_value_counts_by_its_date(
-        self, db: Session, user: User, provider: str, series: str, fields: dict[str, Any], day: int, kept: bool
+        self, db: Session, user: User, fields: dict[str, Any], day: int, kept: bool
     ) -> None:
         # Stamped with the start of its day, which is earlier than ``not_before`` on both days.
-        sample = _sample(user, DAY + timedelta(days=day), SeriesType(series), provider, **fields)
+        sample = _sample(user, DAY + timedelta(days=day), SeriesType.steps, **fields)
         DataPointSeriesRepository(DataPointSeries).bulk_create(db, [sample])
         assert _count(db, DataPointSeries, user) == int(kept)
 
@@ -221,6 +218,153 @@ class TestSamples:
     ) -> None:
         DataPointSeriesRepository(DataPointSeries).bulk_create(db, [_sample(user, DAY, SeriesType(series), provider)])
         assert _count(db, DataPointSeries, user) == 0
+
+
+# What each provider sends for a day, and how many values of it are stored. The day is stamped as
+# the provider stamps it: with the bare date, noon, or the moment it began where the user was.
+def _oura(method: str) -> Callable[[Session, User, datetime], None]:
+    def save(db: Session, user: User, day: datetime) -> None:
+        data = _data_247("oura")
+        # Oura's day of activity begins at four in the morning.
+        stamp = {"day": day.date().isoformat(), "timestamp": day.replace(hour=4).isoformat(), "id": "x", "score": 80}
+        match method:
+            case "spo2":
+                item = stamp | {"spo2_percentage": {"average": 97}, "breathing_disturbance_index": 3}
+                data.save_spo2_data(db, user.id, [item])
+            case "cardiovascular age":
+                aged = data.normalize_cardiovascular_age_samples([stamp | {"vascular_age": 40}], user.id)
+                data.save_cardiovascular_age_data(db, user.id, aged)
+            case "vo2 max":
+                data.save_vo2_data(db, user.id, [stamp | {"vo2_max": 45}])
+            case "readiness":
+                data.save_readiness_data(db, user.id, data.normalize_readiness([stamp], user.id))
+            case "activity":
+                data.save_activity_data(db, user.id, data.normalize_activity_samples([stamp | {"steps": 9}], user.id))
+            case "sleep score":
+                data.save_daily_sleep_scores(db, user.id, data.normalize_daily_sleep_scores([stamp], user.id))
+
+    return save
+
+
+def _garmin(method: str) -> Callable[[Session, User, datetime], None]:
+    def save(db: Session, user: User, day: datetime) -> None:
+        data = _data_247("garmin")
+        # Midnight in a zone one hour ahead of UTC.
+        began = {"startTimeInSeconds": int(day.timestamp()) - 3600, "startTimeOffsetInSeconds": 3600, "summaryId": "s"}
+        match method:
+            case "dailies":
+                resting = began | {"restingHeartRateInBeatsPerMinute": 50}
+                data.save_dailies_data(db, user.id, data.normalize_dailies(resting, user.id))
+            case "user metrics":
+                metrics = {"calendarDate": day.date().isoformat(), "vo2Max": 45, "fitnessAge": 30}
+                data.save_user_metrics_data(db, user.id, metrics)
+            case "respiration":
+                data.save_respiration_data(db, user.id, began | {"avgWakingRespirationValue": 14})
+            case "pulse ox":
+                data.save_pulse_ox_data(db, user.id, began | {"avgSpo2": 97})
+            case "body battery":
+                score = data._normalize_body_battery_health_score(
+                    user.id, began | {"timeOffsetBodyBatteryValues": {"0": 80}}
+                )
+                health_score_service.bulk_create(db, [score])
+
+    return save
+
+
+def _polar(db: Session, user: User, day: datetime) -> None:
+    night = {"date": day.date().isoformat(), "nightly_recharge_status": 3}
+    night |= {"heart_rate_avg": 50, "heart_rate_variability_avg": 60}
+    _, samples = _data_247("polar").normalize_nightly_recharge([night], user.id)
+    timeseries_service.bulk_create_samples(db, samples)
+
+
+def _sensorbio(db: Session, user: User, day: datetime) -> None:
+    data = _data_247("sensorbio")
+    scores = {
+        "recovery": {"value": 70},
+        "sleep": {"value": 80, "biometrics": {"resting_bpm": 50, "hrv": 60, "spo2": 97}},
+    }
+    data.save_recovery_data(db, user.id, data.normalize_recovery(scores | {"date": day.date().isoformat()}, user.id))
+
+
+def _ultrahuman(db: Session, user: User, day: datetime) -> None:
+    data = _data_247("ultrahuman")
+    vo2 = {"type": "vo2_max", "object": {"value": 45, "day_start_timestamp": int(day.timestamp()) - 3600}}
+    with patch.object(data, "_fetch_daily_metrics", return_value=[vo2]):
+        data.load_and_save_all(db, user.id, start_time=day, end_time=day)
+
+
+def _whoop(db: Session, user: User, day: datetime) -> None:
+    cycle = {"id": 1, "score_state": "SCORED", "start": day.replace(hour=5).isoformat(), "end": NOW.isoformat()}
+    energy, strain = _data_247("whoop").normalize_cycle(cycle | {"score": {"strain": 9, "kilojoule": 5000}}, user.id)
+    timeseries_service.bulk_create_samples(db, [energy])
+    health_score_service.bulk_create(db, [strain])
+
+
+def _google(db: Session, user: User, day: datetime) -> None:
+    data = _data_247("google_health")
+    timeseries_service.bulk_create_samples(
+        db, [data._sample(user.id, day, 50, SeriesType.resting_heart_rate, is_daily_total=True)]
+    )
+
+
+def _data_247(provider: str) -> Any:
+    return ProviderFactory().get_provider(provider).data_247
+
+
+WHOLE_DAYS: list[tuple[str, Callable[[Session, User, datetime], None], int]] = [
+    ("oura spo2 and breathing disturbance", _oura("spo2"), 2),
+    ("oura cardiovascular age", _oura("cardiovascular age"), 1),
+    ("oura vo2 max", _oura("vo2 max"), 1),
+    ("oura readiness score", _oura("readiness"), 1),
+    ("oura activity and its score", _oura("activity"), 2),
+    ("oura sleep score", _oura("sleep score"), 1),
+    ("garmin resting heart rate", _garmin("dailies"), 1),
+    ("garmin vo2 max and fitness age", _garmin("user metrics"), 2),
+    ("garmin average respiration", _garmin("respiration"), 1),
+    ("garmin average pulse ox", _garmin("pulse ox"), 1),
+    ("garmin body battery score", _garmin("body battery"), 1),
+    ("polar nightly recharge", _polar, 2),
+    ("sensorbio recovery and its scores", _sensorbio, 5),
+    ("ultrahuman vo2 max", _ultrahuman, 1),
+    ("whoop energy and strain", _whoop, 2),
+    ("google resting heart rate", _google, 1),
+]
+
+
+class TestWhatProvidersStampWithADay:
+    @pytest.mark.parametrize(("save", "values"), [c[1:] for c in WHOLE_DAYS], ids=[c[0] for c in WHOLE_DAYS])
+    def test_it_counts_by_its_date(
+        self, db: Session, user: User, plain: User, save: Callable[[Session, User, datetime], None], values: int
+    ) -> None:
+        def stored(someone: User) -> int:
+            return _count(db, DataPointSeries, someone) + _count(db, HealthScore, someone)
+
+        # The same day data for a user without a state shows that the payload is well formed.
+        save(db, plain, DAY - timedelta(days=1))
+        assert stored(plain) == values
+        save(db, user, DAY - timedelta(days=1))
+        assert stored(user) == 0
+        save(db, user, DAY)
+        assert stored(user) == values
+
+    def test_values_with_a_moment_beside_them_count_by_that_moment(self, db: Session, user: User) -> None:
+        garmin, oura = _data_247("garmin"), _data_247("oura")
+        # One reading at 01:00 and one at 17:00; the limit is 15:00.
+        readings = {"3600": 14, str(17 * 3600): 15}
+        began = {"startTimeInSeconds": int(DAY.timestamp())}
+        garmin.save_respiration_data(db, user.id, began | {"timeOffsetEpochToBreaths": readings})
+        garmin.save_pulse_ox_data(db, user.id, began | {"timeOffsetSpo2Values": readings})
+        assert _count(db, DataPointSeries, user) == 2
+        met = {"interval": 8 * 3600.0, "items": [1.1, 1.2, 1.3], "timestamp": DAY.isoformat()}
+        day = {"id": "x", "day": DAY.date().isoformat(), "met": met, "class_5_min": "1" * 288}
+        oura.save_activity_data(db, user.id, oura.normalize_activity_samples([day], user.id))
+        # Of 00:00, 08:00 and 16:00 only the last.
+        assert _count(db, DataPointSeries, user) == 3
+
+    def test_the_marker_is_not_stored(self, user: User) -> None:
+        assert "is_whole_day" not in _sample(user, DAY, SeriesType.vo2_max, is_whole_day=True).model_dump()
+        assert "is_whole_day" not in _score(user, DAY, is_whole_day=True).model_dump()
 
 
 class TestScores:
@@ -416,10 +560,10 @@ class TestWithoutAState:
         assert _count(db, EventRecord, plain) == 1
 
     def test_old_samples_are_kept(self, db: Session, plain: User) -> None:
-        for provider, series in [("oura", "steps"), ("oura", "weight"), *sorted(WHOLE_DAY_SERIES)]:
-            sample = _sample(plain, self.OLD, SeriesType(series), provider)
+        for series, fields in [("steps", {}), ("weight", {}), ("vo2_max", {"is_whole_day": True})]:
+            sample = _sample(plain, self.OLD, SeriesType(series), **fields)
             DataPointSeriesRepository(DataPointSeries).bulk_create(db, [sample])
-        assert _count(db, DataPointSeries, plain) == 2 + len(WHOLE_DAY_SERIES)
+        assert _count(db, DataPointSeries, plain) == 3
 
     def test_old_scores_are_kept(self, db: Session, plain: User) -> None:
         health_score_service.create(db, _score(plain, self.OLD))

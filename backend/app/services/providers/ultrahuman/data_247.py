@@ -618,6 +618,7 @@ class Ultrahuman247Data(Base247DataTemplate):
                                     recorded_at=datetime.fromtimestamp(vo2_ts, tz=timezone.utc),
                                     value=Decimal(str(vo2_value)),
                                     series_type=SeriesType.vo2_max,
+                                    is_whole_day=True,
                                 )
                             )
 

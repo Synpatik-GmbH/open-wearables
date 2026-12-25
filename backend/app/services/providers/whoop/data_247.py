@@ -1097,6 +1097,7 @@ class Whoop247Data(Base247DataTemplate):
                 user_id=user_id,
                 provider=ProviderName.WHOOP,
                 category=HealthScoreCategory.STRAIN,
+                is_whole_day=True,
                 value=strain,
                 recorded_at=recorded_at,
                 zone_offset=zone_offset,

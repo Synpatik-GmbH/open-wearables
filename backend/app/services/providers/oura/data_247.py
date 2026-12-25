@@ -200,6 +200,7 @@ class Oura247Data(Base247DataTemplate):
                     value=activity.score,
                     provider=ProviderName.OURA,
                     recorded_at=recorded_at,
+                    is_whole_day=True,
                     components=components or None,
                 )
             )
@@ -417,6 +418,7 @@ class Oura247Data(Base247DataTemplate):
                         recorded_at=recorded_at,
                         value=Decimal(str(value)),
                         series_type=SeriesType.cardiovascular_age,
+                        is_whole_day=True,
                     )
                 )
             except Exception as e:
@@ -492,6 +494,7 @@ class Oura247Data(Base247DataTemplate):
                     value=item.score,
                     provider=ProviderName.OURA,
                     recorded_at=recorded_at,
+                    is_whole_day=True,
                     components=components or None,
                 )
             )
@@ -953,6 +956,7 @@ class Oura247Data(Base247DataTemplate):
                     value=sleep.score,
                     provider=ProviderName.OURA,
                     recorded_at=recorded_at,
+                    is_whole_day=True,
                     components=components or None,
                 )
             )
@@ -1020,6 +1024,7 @@ class Oura247Data(Base247DataTemplate):
                             recorded_at=recorded_at,
                             value=Decimal(str(avg_spo2)),
                             series_type=SeriesType.oxygen_saturation,
+                            is_whole_day=True,
                         )
                     )
                 except Exception as e:
@@ -1048,6 +1053,7 @@ class Oura247Data(Base247DataTemplate):
                             recorded_at=recorded_at,
                             value=Decimal(str(bdi)),
                             series_type=SeriesType.breathing_disturbance_index,
+                            is_whole_day=True,
                         )
                     )
                 except Exception as e:
@@ -1281,6 +1287,7 @@ class Oura247Data(Base247DataTemplate):
                         recorded_at=recorded_at,
                         value=Decimal(str(vo2_max)),
                         series_type=SeriesType.vo2_max,
+                        is_whole_day=True,
                     )
                 )
             except Exception as e:

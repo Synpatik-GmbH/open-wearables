@@ -38,6 +38,8 @@ class HealthScoreCreate(HealthScoreBase):
     data_source_id: UUID | None = None
     provider: ProviderName
     event_record_id: UUID | None = None
+    # FORK: as ``TimeSeriesSampleCreate.is_whole_day``. A score stamped midnight UTC is one without saying so.
+    is_whole_day: bool = Field(False, exclude=True)
 
 
 class HealthScoreUpdate(HealthScoreBase): ...
