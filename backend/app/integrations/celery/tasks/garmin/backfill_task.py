@@ -9,7 +9,7 @@ Redis state management lives in ``app.services.providers.garmin.backfill_state``
 """
 
 from logging import getLogger
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from celery import shared_task
@@ -107,6 +107,76 @@ def _release_shared_backfill_primary(user_id: str, *, overall_status: SyncStatus
     release_primary_for_user("garmin", provider_user_id, UUID(user_id), scope="backfill")
     clear_secondaries("garmin", provider_user_id, scope="backfill")
     get_redis_client().delete(_get_key(user_id, "shared_provider_user_id"))
+
+
+def stop_paused_backfill(user_id: str) -> None:
+    """End the run of a user whose collection is paused, and let the profiles linked to it go on.
+
+    FORK: this user may hold the backfill lock of a Garmin account that other profiles share and
+    receive this run's data through. Their collection is not paused, so each of them is started:
+    the first takes the lock and the others register behind it, as with any concurrent start. One
+    that is paused itself, or may not ask for history, is skipped there. The user's own windows are
+    kept, so that a later start resumes them.
+    """
+    release_backfill_lock(user_id)
+    client = get_redis_client()
+    shared_key = _get_key(user_id, "shared_provider_user_id")
+    provider_user_id = cast(str | None, client.get(shared_key))
+    # Of several tasks that find the pause at once, only the one that deletes the key hands over.
+    if not provider_user_id or not client.delete(shared_key):
+        return
+
+    release_primary_for_user("garmin", provider_user_id, UUID(user_id), scope="backfill")
+    clear_secondaries("garmin", provider_user_id, scope="backfill")
+
+    with SessionLocal() as db:
+        connections = UserConnectionRepository().get_all_by_provider_user_id(db, "garmin", provider_user_id)
+        linked = [str(connection.user_id) for connection in connections if str(connection.user_id) != user_id]
+    # One that has finished a run of its own would end this one at once, for the others too.
+    linked = [linked_id for linked_id in linked if get_current_window(linked_id) < get_total_windows(linked_id)]
+
+    # Before the starts, which give each profile a new trace ID.
+    _close_stopped_run(user_id, SyncSource.BACKFILL)
+    for linked_id in linked:
+        _close_stopped_run(linked_id, SyncSource.LINKED_ACCOUNT, primary_user_id=UUID(user_id))
+    for linked_id in linked:
+        start_full_backfill.apply_async(args=[linked_id])
+
+    log_structured(
+        logger,
+        "info",
+        "Backfill stopped: collection is paused for this user",
+        provider="garmin",
+        user_id=user_id,
+        linked_profiles_started=len(linked),
+    )
+
+
+def _close_stopped_run(user_id: str, source: SyncSource, *, primary_user_id: UUID | None = None) -> None:
+    """Best effort: a run that cannot be reported must not keep the linked profiles from starting."""
+    trace_id = get_trace_id(user_id)
+    if not trace_id:
+        return
+    try:
+        emit_sync_completed(
+            UUID(user_id),
+            "garmin",
+            source,
+            run_id=f"garmin_backfill_{user_id}_{trace_id}",
+            scope=SyncScope.HISTORICAL,
+            status=SyncStatus.UNFINISHED,
+            message="Garmin backfill stopped",
+            primary_user_id=primary_user_id,
+        )
+    except Exception as exc:
+        log_structured(
+            logger,
+            "error",
+            "Could not close the stopped backfill run",
+            provider="garmin",
+            user_id=user_id,
+            error_code=type(exc).__name__,
+        )
 
 
 @shared_task
@@ -358,8 +428,10 @@ def trigger_next_pending_type(user_id: str) -> dict[str, Any]:
     Called after a webhook receives data for a type, or after a type fails.
     """
     with SessionLocal() as db:
-        if collection_state_service.is_paused(db, user_id):
-            return {"status": "skipped", "reason": COLLECTION_PAUSED}
+        paused = collection_state_service.is_paused(db, user_id)
+    if paused:
+        stop_paused_backfill(user_id)
+        return {"status": "skipped", "reason": COLLECTION_PAUSED}
 
     trace_id = get_trace_id(user_id)
 

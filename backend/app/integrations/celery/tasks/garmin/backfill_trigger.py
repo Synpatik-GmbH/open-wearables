@@ -48,7 +48,7 @@ logger = getLogger(__name__)
 @shared_task
 def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
     """Trigger backfill for a specific data type."""
-    from app.integrations.celery.tasks.garmin.backfill_task import trigger_next_pending_type
+    from app.integrations.celery.tasks.garmin.backfill_task import stop_paused_backfill, trigger_next_pending_type
     from app.integrations.celery.tasks.garmin.backfill_timeout import (
         _classify_chain_stop_error,
         _finalize_chain_stop,
@@ -71,8 +71,10 @@ def trigger_backfill_for_type(user_id: str, data_type: str) -> dict[str, Any]:
         return {"error": f"Invalid user_id: {e}"}
 
     with SessionLocal() as db:
-        if collection_state_service.is_paused(db, user_uuid):
-            return {"status": "skipped", "reason": COLLECTION_PAUSED}
+        paused = collection_state_service.is_paused(db, user_uuid)
+    if paused:
+        stop_paused_backfill(user_id)
+        return {"status": "skipped", "reason": COLLECTION_PAUSED}
 
     trace_id = get_trace_id(user_id)
     type_trace_id = set_type_trace_id(user_id, data_type)

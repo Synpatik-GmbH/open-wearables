@@ -17,9 +17,11 @@ from sqlalchemy.orm import Session
 from app.integrations.celery.tasks.garmin.backfill_task import start_full_backfill, trigger_next_pending_type
 from app.integrations.celery.tasks.garmin.backfill_trigger import trigger_backfill_for_type
 from app.integrations.celery.tasks.webhook_push_task import process_webhook_push
-from app.models import DataPointSeries, DataSource, EventRecord, UserConnection
+from app.integrations.redis_client import get_redis_client
+from app.models import CollectionState, DataPointSeries, DataSource, EventRecord, UserConnection
 from app.schemas.auth import ConnectionStatus
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.garmin.backfill_state import advance_window, init_window_state
 from app.services.providers.google_health.webhook_handler import GoogleWebhookHandler
 from tests.factories import CollectionStateFactory, UserConnectionFactory, UserFactory
 from tests.providers.garmin.test_garmin_push_without_active_connection import ACTIVITY as OLD_ACTIVITY
@@ -267,3 +269,99 @@ class TestGarminBackfill:
             with pytest.raises(InterruptedError):
                 trigger_backfill_for_type(user_id, "sleeps")
         state.assert_called_once()
+
+
+class TestGarminBackfillOfASharedAccount:
+    """A pause during the run of the profile that asks Garmin for all of them."""
+
+    @pytest.fixture
+    def user_id(self) -> str:
+        return str(_connect("garmin", GARMIN_USER, paused=False).user_id)
+
+    @pytest.fixture
+    def queued(self) -> Iterator[list[str]]:
+        """The starts the hand-over asks for, in order. Nothing is sent to Garmin."""
+        starts: list[str] = []
+        with (
+            patch(f"{BACKFILL}.trigger_backfill_for_type"),
+            patch.object(start_full_backfill, "apply_async", side_effect=lambda args: starts.append(args[0])),
+        ):
+            yield starts
+
+    @staticmethod
+    def _pause(db: Session, user_id: str) -> None:
+        state = db.get(CollectionState, UUID(user_id))
+        assert state is not None
+        state.paused_from, state.paused_until = YESTERDAY, datetime.now(UTC) + timedelta(days=1)
+        db.flush()
+
+    @staticmethod
+    def _primary() -> str | None:
+        raw = get_redis_client().get(f"linked_sync:garmin:{GARMIN_USER}:backfill:primary")
+        return str(raw).split(":")[0] if raw else None
+
+    @pytest.mark.parametrize("task", ["next", "type"])
+    def test_the_linked_profiles_go_on(self, db: Session, user_id: str, queued: list[str], task: str) -> None:
+        linked = [str(_connect("garmin", GARMIN_USER, paused=paused).user_id) for paused in (None, False)]
+        other_account = _connect("garmin", "someone-else", paused=None)
+        assert start_full_backfill(user_id)["status"] == "started"
+        self._pause(db, user_id)
+
+        def fires() -> dict[str, Any]:
+            return trigger_next_pending_type(user_id) if task == "next" else trigger_backfill_for_type(user_id, "hrv")
+
+        assert fires() == SKIPPED
+        assert sorted(queued) == sorted(linked)
+        assert str(other_account.user_id) not in queued
+        # A second task of the same run finds nothing left to hand over.
+        assert fires() == SKIPPED
+        assert len(queued) == 2
+        # The lock is free at once: the first to start asks Garmin, the other waits for its data.
+        assert [start_full_backfill(started)["status"] for started in queued] == ["started", "secondary"]
+        assert self._primary() == queued[0]
+        # The user's own lock is free too, so the run can be resumed after the pause.
+        assert get_redis_client().get(f"garmin:backfill:{user_id}:lock") is None
+
+    def test_a_linked_profile_that_is_paused_too_is_passed_over(
+        self, db: Session, user_id: str, queued: list[str]
+    ) -> None:
+        also_paused = str(_connect("garmin", GARMIN_USER, paused=True).user_id)
+        linked = str(_connect("garmin", GARMIN_USER, paused=None).user_id)
+        start_full_backfill(user_id)
+        self._pause(db, user_id)
+        trigger_next_pending_type(user_id)
+        assert start_full_backfill(also_paused) == SKIPPED
+        assert start_full_backfill(linked)["status"] == "started"
+        assert self._primary() == linked
+
+    def test_a_linked_profile_that_has_finished_does_not_end_the_run_for_the_others(
+        self, db: Session, user_id: str, queued: list[str]
+    ) -> None:
+        finished = str(_connect("garmin", GARMIN_USER, paused=None).user_id)
+        linked = str(_connect("garmin", GARMIN_USER, paused=None).user_id)
+        init_window_state(finished)
+        advance_window(finished)
+        start_full_backfill(user_id)
+        self._pause(db, user_id)
+        trigger_next_pending_type(user_id)
+        assert queued == [linked]
+
+    def test_the_stopped_runs_are_closed_and_a_failure_to_do_so_changes_nothing(
+        self, db: Session, user_id: str, queued: list[str]
+    ) -> None:
+        linked = str(_connect("garmin", GARMIN_USER, paused=None).user_id)
+        start_full_backfill(user_id)
+        self._pause(db, user_id)
+        with patch(f"{BACKFILL}.emit_sync_completed", side_effect=ConnectionError) as closed:
+            assert trigger_next_pending_type(user_id) == SKIPPED
+        assert [(str(call.args[0]), call.kwargs["status"]) for call in closed.call_args_list] == [
+            (user_id, "unfinished"),
+            (linked, "unfinished"),
+        ]
+        assert queued == [linked]
+
+    def test_a_run_that_is_not_paused_keeps_the_lock(self, user_id: str, queued: list[str]) -> None:
+        _connect("garmin", GARMIN_USER, paused=None)
+        start_full_backfill(user_id)
+        assert trigger_next_pending_type(user_id)["status"] == "continuing"
+        assert (queued, self._primary()) == ([], user_id)
