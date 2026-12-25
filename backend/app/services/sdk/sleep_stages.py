@@ -1,9 +1,14 @@
 from datetime import datetime
+from types import SimpleNamespace
+from typing import Any
 
+from app.config import settings
+from app.constants.series_types.sdk import get_apple_sleep_phase
 from app.constants.sleep import SleepStageType
 from app.schemas.model_crud.activities import SleepStage
-from app.schemas.providers.mobile_sdk import SleepStateStage
+from app.schemas.providers.mobile_sdk import SLEEP_START_STATES, SleepStateStage
 from app.schemas.providers.mobile_sdk.sync_request import SleepRecord
+from app.utils.sleep_interval import interval_gap
 
 
 def ordered_sleep_stages(stages: list[SleepRecord]) -> list[SleepRecord]:
@@ -134,3 +139,37 @@ def normalized_sleep_window(
     """Use the unchanged finalizer's cleaned window, retaining legacy fallback bounds."""
     _, cleaned = _calculate_final_metrics(stages)
     return (cleaned[0].start_time, cleaned[-1].end_time) if cleaned else (raw_start, raw_end)
+
+
+def join_into_nights(nights: list[SimpleNamespace], stages: list[SleepRecord], **identity: Any) -> None:
+    """Add ordered stages to the nights they belong to, opening new ones with ``identity``, as the importer does."""
+    for item in stages:
+        phase = get_apple_sleep_phase(item.stage)
+        if phase is None or item.endDate <= item.startDate:
+            continue
+        near = next(
+            (
+                r
+                for r in reversed(nights)
+                if interval_gap(item.startDate, item.endDate, r.start_datetime, r.end_datetime)
+                <= settings.sleep_end_gap_minutes * 60
+            ),
+            None,
+        )
+        stage = SleepStateStage(stage=phase.value, start_time=item.startDate, end_time=item.endDate)
+        if near is not None:
+            near.stages.append(stage)
+            near.start_datetime = min(near.start_datetime, item.startDate)
+            near.end_datetime = max(near.end_datetime, item.endDate)
+            if item.zoneOffset and not near.zone_offset:
+                near.zone_offset = item.zoneOffset
+        elif phase in SLEEP_START_STATES:
+            nights.append(
+                SimpleNamespace(
+                    **identity,
+                    start_datetime=item.startDate,
+                    end_datetime=item.endDate,
+                    zone_offset=item.zoneOffset,
+                    stages=[stage],
+                )
+            )

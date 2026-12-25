@@ -537,6 +537,55 @@ class TestFileImport:
             assert left == ((2, 1, 1) if all_kept else (0, 0, 0))
             assert skipper.skipped == (0 if all_kept else 4)
 
+    @staticmethod
+    def _sleep(*stages: tuple[str, float, float]) -> SyncRequest:
+        """Stages as (name, first hour, last hour), counted from the limit."""
+        records = [
+            SleepRecord(
+                stage=stage,
+                startDate=NOT_BEFORE + timedelta(hours=start),
+                endDate=NOT_BEFORE + timedelta(hours=end),
+            )
+            for stage, start, end in stages
+        ]
+        return SyncRequest(provider="apple", sdkVersion="n/a", syncTimestamp=NOW, data=SyncRequestData(sleep=records))
+
+    @pytest.mark.parametrize(
+        ("stages", "left"),
+        [
+            ([("light", -2, -1), ("deep", -1, 1), ("rem", 1, 3)], 0),
+            # Two hours apart is still one night, a little more is another one.
+            ([("light", -2, -1), ("light", 1, 3)], 0),
+            ([("light", -2, -1), ("light", 1.1, 3)], 1),
+            # Another app's copy, not in order.
+            ([("rem", 1, 3), ("light", -1, 1), ("sleeping", 0.5, 3)], 0),
+            # In bed before the limit, asleep after it: the night begins when sleep does.
+            ([("in_bed", -1, 7), ("light", 0.5, 7)], 2),
+            # Awake before any sleep opens no night.
+            ([("awake", -1, -0.5), ("light", 0.5, 7)], 1),
+            ([("in_bed", -3, 5), ("light", -2, 5), ("light", 20, 27)], 1),
+        ],
+        ids=["contiguous", "gap", "other night", "unordered", "in bed", "awake first", "next night stays"],
+    )
+    def test_a_night_is_kept_or_dropped_whole_as_from_the_phone(
+        self, db: Session, user: User, plain: User, stages: list, left: int
+    ) -> None:
+        skipper = PrestartSkipper.for_member(db, str(user.id))
+        assert len(skipper.sleep(self._sleep(*stages)).data.sleep) == left
+        assert skipper.skipped == len(stages) - left
+        assert len(PrestartSkipper.for_member(db, str(plain.id)).sleep(self._sleep(*stages)).data.sleep) == len(stages)
+
+        # The phone's own payload, cleaned by the other path, agrees.
+        WearableHistoryRepository().begin_source(db, user.id, "apple", NOW)
+        payload = self._sleep(*stages).model_dump(mode="json", by_alias=True)
+        assert _kept(sanitize_sdk_payload(db, user.id, payload))["sleep"] == left
+
+    def test_a_night_cut_by_the_end_of_a_chunk_is_dropped_whole(self, db: Session, user: User) -> None:
+        skipper = PrestartSkipper.for_member(db, str(user.id))
+        chunks = [[("light", -2, -1)], [("deep", 0, 2)], [("rem", 2, 4), ("light", 20, 27)]]
+        assert [len(skipper.sleep(self._sleep(*chunk)).data.sleep) for chunk in chunks] == [0, 0, 1]
+        assert skipper.skipped == 3
+
     def test_a_state_that_comes_during_the_import_counts_from_the_next_chunk(self, db: Session) -> None:
         user = UserFactory()
         skipper = PrestartSkipper.for_member(db, str(user.id))

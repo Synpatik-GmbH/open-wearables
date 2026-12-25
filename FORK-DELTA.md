@@ -585,22 +585,35 @@ connection), both empty. **A user without a row is collected exactly as before.*
 
 | Way in | While paused |
 |---|---|
-| pull task, per connection | skipped before the shared-account lock and the call budget; the cursor stays; the pull at connect leaves its start as a mark |
-| `/sync`, `/sync/historical` | 409 |
+| pull task, per connection | skipped before the shared-account lock and the call budget; the cursor stays; a historical pull leaves its start as a mark |
+| `/sync`, `/sync/historical`, the two live workout routes (`vendor_workouts.py`) | 409 |
 | Polar `/sync/last-night` | 200 `{"outcome": "refused", "reason": "collection_paused", "stored": 0}` |
-| provider messages | acknowledged, `{"status": "skipped", "reason": "collection_paused"}`; linked users are asked one by one; lost access and changed permissions are processed |
-| Garmin backfill | does nothing |
+| provider messages | acknowledged, `{"status": "skipped", "reason": "collection_paused"}`; linked users are asked one by one; lost access, changed permissions and deletions (Whoop `*.deleted`, Strava activity delete) are processed, a deletion without moving the cursor |
+| Garmin backfill | asks for nothing; a run in progress ends and releases its locks, and every linked user who has not finished a run is started in its place |
 | phone upload | 503 before anything is written, so the phone keeps the data |
 | file import | 409, abort stays open; the storage message is acknowledged and the upload marked `failed` |
 
 - **Afterwards:** the first live pull starts at the mark (`from_at`), never before 00:00
-  Europe/Berlin 90 days ago nor before `not_before`, and deletes the mark only if it succeeded and
-  no later pause set it again. Only for providers that pull from `last_synced_at`
+  Europe/Berlin 90 days ago nor before `not_before`, and deletes the mark only if it was complete
+  and no later pause set it again. Only for providers that pull from `last_synced_at`
   (`ProviderCapabilities.pulls_from_cursor`; Polar asks for fixed windows). A provider whose live
   sync is set to webhook has no live pull, so nothing asks again for what a pause skipped.
+- **Complete** means that no data type failed, no request to the provider failed
+  (`failed_fetches.py` counts them in `make_authenticated_request` and Withings' own calls, because
+  most providers log a failed request and go on; a 404 is "nothing here") and the result reports no
+  gap (`*_partial`, `failed_days`, `errors`). Otherwise the mark stays and is used again after 1, 2,
+  4, 8, 16, 24 and 24 hours: **at most eight pulls from one mark, over a little more than three
+  days**, then it is deleted with a warning. Pulls in between start at the cursor. `last_synced_at`
+  moves as it always did.
 - **Limits:** for a user with a row, during and after a pause, nothing that begins before those two
-  moments is taken in, of any kind. Whole-day values count by date (`is_daily_total`, and
-  `WHOLE_DAY_SERIES` for those that are not sums). Stored rows can still be edited.
+  moments is taken in, of any kind. Whole-day values count by date: `is_daily_total`, or
+  `is_whole_day`, which the save path sets for a value or score stamped with its day and which is
+  never stored. **A new value of that kind has to set it.** A night counts whole by when sleep
+  begins, from the phone and in a file import, there also across the chunks the file is read in.
+  Stored rows can still be edited.
+- **Known limit: one night in several pieces.** Each phone upload is judged alone. If the piece that
+  holds the beginning lies before the limit and a later upload brings the rest, the rest is stored
+  as a shorter night. The same holds in a file whose later chunk brings an earlier piece.
 - **Known limit: an uploaded file that was not imported.** It is deleted as after a failed import,
   by `delete_processed_files`, once the user's Apple source is past its first week. A user without
   an Apple source keeps the file until there is one, as today.

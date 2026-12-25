@@ -7,7 +7,13 @@ class CollectionStateWrite(BaseModel):
     """The whole state. Every field is required, so a field left out cannot end a pause by accident."""
 
     version: int = Field(ge=0, le=2**63 - 1, description="Orders the writes; only a newer version is stored")
-    paused_from: AwareDatetime | None = Field(description="When the pause began, or null when there is none")
+    paused_from: AwareDatetime | None = Field(
+        description=(
+            "When the pause began, or null when there is none. The first pull after the pause goes back to it. "
+            "Whether collection is paused depends on paused_until alone, so a paused_from slightly ahead of "
+            "this server's clock is accepted and the pause holds at once"
+        )
+    )
     paused_until: AwareDatetime | None = Field(description="When the pause ends by itself, or null when there is none")
     not_before: AwareDatetime | None = Field(description="Nothing that begins before this is taken in")
 

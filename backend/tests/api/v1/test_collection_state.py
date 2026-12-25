@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.models import CollectionCatchUp, CollectionState, User, UserConnection
 from app.schemas.auth import ConnectionStatus
+from app.services.collection_state_service import collection_state_service
 from tests.factories import CollectionCatchUpFactory, CollectionStateFactory, UserConnectionFactory, UserFactory
 
 NOW = datetime.now(UTC).replace(microsecond=0)
@@ -175,6 +176,15 @@ class TestMarks:
     ) -> None:
         _put(client, user.id, api_key_header, _body(1, paused_from=FROM, paused_until=NOW - timedelta(minutes=1)))
         assert _marks(db) == {}
+
+    def test_a_beginning_ahead_of_our_clock_is_accepted_and_the_pause_holds_at_once(
+        self, client: TestClient, db: Session, user: User, connection: UserConnection, api_key_header: dict
+    ) -> None:
+        ahead = datetime.now(UTC).replace(microsecond=0) + timedelta(minutes=5)
+        response = _put(client, user.id, api_key_header, _body(1, paused_from=ahead, paused_until=UNTIL))
+        assert response.status_code == 200
+        assert collection_state_service.is_paused(db, user.id)
+        assert _marks(db) == {connection.id: (ahead, 1)}
 
     def test_connections_and_tokens_stay_as_they_are(
         self, client: TestClient, db: Session, user: User, connection: UserConnection, api_key_header: dict
