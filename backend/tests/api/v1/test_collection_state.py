@@ -148,6 +148,21 @@ class TestMarks:
         _put(client, user.id, api_key_header, _body(7, paused_from=FROM, paused_until=UNTIL))
         assert _marks(db) == {connection.id: (FROM + timedelta(days=kept), 7)}
 
+    @pytest.mark.parametrize("version", [4, 5])
+    def test_a_refused_write_during_a_pause_marks_nothing(
+        self,
+        client: TestClient,
+        db: Session,
+        user: User,
+        connection: UserConnection,
+        api_key_header: dict,
+        version: int,
+    ) -> None:
+        CollectionStateFactory(user=user, version=5, paused=True)
+        earlier = _body(version, paused_from=FROM - timedelta(days=9), paused_until=UNTIL)
+        assert _put(client, user.id, api_key_header, earlier).json() == {"version": 5}
+        assert _marks(db) == {}
+
     def test_ending_a_pause_keeps_the_mark(
         self, client: TestClient, db: Session, user: User, connection: UserConnection, api_key_header: dict
     ) -> None:

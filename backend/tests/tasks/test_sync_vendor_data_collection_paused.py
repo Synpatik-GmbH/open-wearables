@@ -98,12 +98,21 @@ class TestWhilePaused:
         assert _cursor(db, connection) == CURSOR
         assert _mark(db, connection) is None
 
-    @pytest.mark.parametrize("asked", [{"start_date": "2026-12-01T00:00:00+00:00"}, {"is_historical": True}])
+    @pytest.mark.parametrize(
+        "asked",
+        [
+            {"start_date": "2026-12-01T00:00:00+00:00"},
+            {"is_historical": True},
+            {"start_date": "2026-12-01T00:00:00+00:00", "is_historical": True},
+            {"start_date": "2026-12-01T00:00:00+00:00", "ignore_pull_interval": True},
+        ],
+    )
     def test_a_queued_pull_of_any_kind_is_refused_and_only_the_one_at_connect_leaves_a_mark(
         self, db: Session, strategy: MagicMock, connection: UserConnection, asked: dict
     ) -> None:
         CollectionStateFactory(user=_user(db, connection), paused=True)
-        sync_vendor_data(str(connection.user_id), **asked)
+        result = sync_vendor_data(str(connection.user_id), **asked)
+        assert result["providers_synced"]["oura"]["params"] == SKIPPED
         strategy.data_247.load_and_save_all.assert_not_called()
         assert _mark(db, connection) is None
 
