@@ -18,12 +18,18 @@ from app.integrations.celery.tasks.garmin.backfill_task import start_full_backfi
 from app.integrations.celery.tasks.garmin.backfill_trigger import trigger_backfill_for_type
 from app.integrations.celery.tasks.webhook_push_task import process_webhook_push
 from app.integrations.redis_client import get_redis_client
-from app.models import CollectionState, DataPointSeries, DataSource, EventRecord, UserConnection
+from app.models import CollectionState, DataPointSeries, DataSource, EventRecord, User, UserConnection
 from app.schemas.auth import ConnectionStatus
 from app.services.providers.factory import ProviderFactory
 from app.services.providers.garmin.backfill_state import advance_window, init_window_state
 from app.services.providers.google_health.webhook_handler import GoogleWebhookHandler
-from tests.factories import CollectionStateFactory, UserConnectionFactory, UserFactory
+from tests.factories import (
+    CollectionStateFactory,
+    DataSourceFactory,
+    EventRecordFactory,
+    UserConnectionFactory,
+    UserFactory,
+)
 from tests.providers.garmin.test_garmin_push_without_active_connection import ACTIVITY as OLD_ACTIVITY
 from tests.providers.garmin.test_garmin_push_without_active_connection import GARMIN_USER
 from tests.providers.garmin.test_garmin_push_without_active_connection import HRV as OLD_HRV
@@ -129,6 +135,31 @@ class TestSingleConnectionProviders:
         assert _push("strava", event | {"aspect_type": "delete"})["status"] == "deauthorized"
         db.refresh(connection)
         assert connection.status == ConnectionStatus.REVOKED
+
+
+class TestDeletions:
+    """A provider's delete removes data and collects none, so a pause does not hold it back."""
+
+    DELETES: dict[str, dict[str, Any]] = {
+        "whoop sleep": MESSAGES["whoop"] | {"type": "sleep.deleted", "id": "gone"},
+        "whoop workout": MESSAGES["whoop"] | {"type": "workout.deleted", "id": "gone"},
+        "strava activity": MESSAGES["strava"] | {"aspect_type": "delete", "object_id": 9},
+    }
+
+    @pytest.mark.parametrize("paused", [True, False, None])
+    @pytest.mark.parametrize("event", DELETES)
+    def test_the_record_is_removed(self, db: Session, event: str, paused: bool | None) -> None:
+        provider = event.split()[0]
+        connection = _connect(provider, paused=paused)
+        source = DataSourceFactory(user=db.get(User, connection.user_id), provider=provider, source=provider)
+        for external_id in ("gone", "9", "kept"):
+            EventRecordFactory(data_source=source, external_id=external_id)
+        _push(provider, self.DELETES[event])
+        left = set(db.scalars(select(EventRecord.external_id).where(EventRecord.data_source_id == source.id)))
+        assert left == {"gone", "9", "kept"} - {str(self.DELETES[event].get("object_id", "gone"))}
+        # The cursor of a paused user must not pass the days that were not fetched.
+        db.refresh(connection)
+        assert (connection.last_synced_at is None) is bool(paused)
 
 
 class TestGoogle:

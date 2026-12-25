@@ -175,12 +175,28 @@ class BaseWebhookHandler(ABC):
 
         Asked by the ``process_webhook_push`` Celery task before ``process_payload``. Override it
         where a payload can be about several users, or is about the connection and not about data:
-        lost access and changed permissions are processed during a pause too.
+        lost access and changed permissions are processed during a pause too. So is a deletion
+        (``removes_data``), which removes data and collects none.
         """
+        if self.removes_data(payload):
+            return payload
         connection = self._connection_of(db, payload)
         if connection is not None and collection_state_service.is_paused(db, connection.user_id):
             return None
         return payload
+
+    def removes_data(self, payload: Any) -> bool:
+        """Whether the payload only tells that a record was deleted at the provider.
+
+        Override it where ``process_payload`` acts on deletions.
+        """
+        return False
+
+    def _mark_synced(self, db: DbSession, connection: UserConnection, payload: Any) -> None:
+        """Move the sync cursor, except for a deletion during a pause: what the pause held back is not fetched yet."""
+        if self.removes_data(payload) and collection_state_service.is_paused(db, connection.user_id):
+            return
+        UserConnectionRepository().update_last_synced_at(db, connection)
 
     def _connection_of(self, db: DbSession, payload: Any) -> UserConnection | None:
         """The connection ``process_payload`` would resolve the payload to."""
