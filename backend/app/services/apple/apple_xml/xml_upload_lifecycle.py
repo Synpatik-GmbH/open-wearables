@@ -31,13 +31,17 @@ def _member(user_id: str) -> UUID | None:
         return None
 
 
-def record_completed_upload(db: Session, bucket: str, object_key: str, user_id: str) -> None:
-    """Track a completed upload once; an unknown member has no history to purge and no row."""
+def record_completed_upload(db: Session, bucket: str, object_key: str, user_id: str) -> bool:
+    """Track a completed upload once; an unknown member has no history to purge and no row.
+
+    True when this call is the one that added the row.
+    """
     member = _member(user_id)
     if member is None:
-        return
-    _repository.record_completed(db, bucket, object_key, member)
+        return False
+    added = _repository.record_completed(db, bucket, object_key, member)
     db.commit()
+    return added
 
 
 def mark_import(db: Session, bucket: str, object_key: str, state: str) -> None:

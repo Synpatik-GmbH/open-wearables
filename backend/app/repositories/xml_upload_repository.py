@@ -12,16 +12,18 @@ from app.models.wearable_history_source import WearableHistorySource
 
 
 class XmlUploadRepository:
-    def record_completed(self, db: Session, bucket: str, object_key: str, member: UUID) -> None:
-        """One row per object; an unknown member writes nothing."""
-        db.execute(
+    def record_completed(self, db: Session, bucket: str, object_key: str, member: UUID) -> bool:
+        """One row per object; an unknown member writes nothing. False: no row was added."""
+        added = db.scalar(
             insert(XmlUpload)
             .from_select(
                 ["id", "user_id", "bucket", "object_key"],
                 select(func.gen_random_uuid(), User.id, literal(bucket), literal(object_key)).where(User.id == member),
             )
             .on_conflict_do_nothing(constraint="uq_xml_uploads_object")
+            .returning(XmlUpload.id)
         )
+        return added is not None
 
     def mark_import(self, db: Session, bucket: str, object_key: str, state: str) -> None:
         db.execute(

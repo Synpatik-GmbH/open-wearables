@@ -3,6 +3,7 @@
 import contextlib
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -10,11 +11,13 @@ import pytest
 from fastapi.exceptions import ResponseValidationError
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import User, XmlUpload
+from app.integrations.celery.tasks.process_aws_upload_task import complete_and_process_aws_upload, process_aws_upload
+from app.integrations.celery.tasks.process_xml_upload_task import process_xml_upload
+from app.models import DataPointSeries, DataSource, User, XmlUpload
 from app.repositories.wearable_history_repository import WearableHistoryRepository
 from app.services.apple.apple_xml.sns_service import SNSService
 from app.services.apple.apple_xml.xml_upload_lifecycle import (
@@ -28,6 +31,13 @@ from tests.services.test_sns_service import _notification
 
 MODULE = "app.api.routes.v1.import_xml"
 SNS = "app.services.apple.apple_xml.sns_service"
+DIRECT_TASK = "app.integrations.celery.tasks.process_xml_upload_task"
+S3_TASK = "app.integrations.celery.tasks.process_aws_upload_task"
+YESTERDAY = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S +0000")
+EXPORT = (
+    '<HealthData><Record type="HKQuantityTypeIdentifierHeartRate" sourceName="Watch" unit="count/min" '
+    f'creationDate="{YESTERDAY}" startDate="{YESTERDAY}" endDate="{YESTERDAY}" value="61"/></HealthData>'
+).encode()
 MULTIPART = {"key": "k", "upload_id": "u"}
 
 ROUTES: dict[str, dict[str, Any]] = {
@@ -124,3 +134,91 @@ def test_the_file_goes_once_the_apple_source_is_past_its_first_week(
     s3 = MagicMock()
     delete_processed_files(db, s3)
     assert s3.delete_object.call_count == int(deleted)
+
+
+class TestAcceptedBeforeThePause:
+    """A pause stops what arrives during it. An import accepted before it goes on, retries included."""
+
+    KEY = "raw/export.xml"
+
+    @pytest.fixture(autouse=True)
+    def session(self, db: Session) -> Iterator[None]:
+        with (
+            patch(f"{SNS}.SessionLocal") as storage_message,
+            patch(f"{DIRECT_TASK}.SessionLocal") as direct,
+            patch(f"{S3_TASK}.SessionLocal") as s3,
+        ):
+            for session_local in (storage_message, direct, s3):
+                session_local.return_value.__enter__.return_value = db
+                session_local.return_value.__exit__.return_value = None
+            yield
+
+    @pytest.fixture
+    def storage(self) -> Iterator[MagicMock]:
+        """Object storage that fails once before it hands out the file."""
+        with patch(f"{S3_TASK}.get_s3_client") as client:
+            client.return_value.get_object.side_effect = [ConnectionError("storage"), {"Body": BytesIO(EXPORT)}]
+            yield client.return_value
+
+    @staticmethod
+    def _message(user: User) -> int:
+        record = {
+            "eventSource": "aws:s3",
+            "s3": {"bucket": {"name": "b"}, "object": {"key": f"{user.id}/raw/export.xml"}},
+        }
+        with patch.object(settings, "apple_xml_upload_completion_mode", "sns"):
+            return SNSService()._process_s3_notification(_notification({"Records": [record]})).status_code
+
+    @staticmethod
+    def _stored(db: Session, user: User) -> int:
+        statement = select(func.count()).select_from(DataPointSeries).join(DataSource)
+        return db.scalar(statement.where(DataSource.user_id == user.id)) or 0
+
+    @staticmethod
+    def _state(db: Session, user: User) -> str | None:
+        return db.scalar(select(XmlUpload.state).where(XmlUpload.user_id == user.id))
+
+    def test_a_direct_import(self, client: TestClient, db: Session, user: User, api_key_header: dict[str, str]) -> None:
+        url = f"/api/v1/users/{user.id}/import/apple/xml/direct"
+        with patch.object(process_xml_upload, "delay") as queued:
+            queued.return_value.id = "t"
+            files = {"file": ("export.xml", EXPORT)}
+            assert client.post(url, headers=api_key_header, files=files).status_code == 200
+            CollectionStateFactory(user=user, paused=True)
+            assert client.post(url, headers=api_key_header, files=files).status_code == 409
+        queued.assert_called_once()
+        process_xml_upload.apply(kwargs=queued.call_args.kwargs, throw=True)
+        assert self._stored(db, user) == 1
+
+    def test_a_multipart_import_that_is_tried_again(
+        self, client: TestClient, db: Session, user: User, api_key_header: dict[str, str], storage: MagicMock
+    ) -> None:
+        url = f"/api/v1/users/{user.id}/import/apple/xml/s3/multipart/complete"
+        body = {"key": f"{user.id}/{self.KEY}", "upload_id": "u", "parts": [{"part_number": 1, "etag": "e"}]}
+        with (
+            patch.object(complete_and_process_aws_upload, "delay") as queued,
+            patch(f"{MODULE}.multipart_upload_service.validate_completion_request", return_value="b"),
+        ):
+            queued.return_value.id = "t"
+            assert client.post(url, headers=api_key_header, json=body).status_code == 202
+            CollectionStateFactory(user=user, paused=True)
+            assert client.post(url, headers=api_key_header, json=body).status_code == 409
+        queued.assert_called_once()
+        with patch(f"{S3_TASK}.multipart_upload_service"):
+            complete_and_process_aws_upload.apply(kwargs=queued.call_args.kwargs)
+        assert storage.get_object.call_count == 2
+        assert (self._stored(db, user), self._state(db, user)) == (1, "imported")
+
+    def test_an_import_whose_storage_message_comes_again_during_the_pause(
+        self, db: Session, user: User, storage: MagicMock
+    ) -> None:
+        with patch.object(process_aws_upload, "delay") as queued:
+            assert self._message(user) == 202
+            CollectionStateFactory(user=user, paused=True)
+            assert self._message(user) == 202
+        queued.assert_called_once()
+        # Marked failed, its file could be deleted before the import has read it.
+        assert self._state(db, user) == "pending_import"
+        process_aws_upload.apply(kwargs=queued.call_args.kwargs)
+        assert storage.get_object.call_count == 2
+        assert (self._stored(db, user), self._state(db, user)) == (1, "imported")

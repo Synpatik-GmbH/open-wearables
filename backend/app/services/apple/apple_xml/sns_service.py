@@ -197,11 +197,14 @@ class SNSService:
 
             # 2.96.9.2 D-04: the upload is complete; track its file until it is deleted.
             with SessionLocal() as db:
-                record_completed_upload(db, bucket_name, object_key, user_id)
+                first_message = record_completed_upload(db, bucket_name, object_key, user_id)
                 if collection_state_service.is_paused(db, user_id):
                     # Not imported, now or later. Its file is treated as after a failed import: the
-                    # clean-up deletes it once the user's Apple source is past its first week.
-                    mark_import(db, bucket_name, object_key, "failed")
+                    # clean-up deletes it once the user's Apple source is past its first week. A
+                    # message that comes again may belong to an import accepted before the pause.
+                    # That one goes on and needs its file.
+                    if first_message:
+                        mark_import(db, bucket_name, object_key, "failed")
                     log_structured(
                         logger,
                         "info",
