@@ -72,17 +72,23 @@ def session(db: Session) -> Iterator[Session]:
 
 
 def _connect(provider: str, account: str = ACCOUNT, *, paused: bool | None) -> UserConnection:
-    """``paused`` None: a user without a state."""
+    """``account`` is what the provider's messages name the user by; ``paused`` None: a user without a state.
+
+    That is the username for Suunto and the id for every other provider. The other of the two has a
+    value of its own, so that a lookup by the wrong one finds nobody.
+    """
+    names = {"provider_user_id": account, "provider_username": f"name-of-{account}"}
+    if provider == "suunto":
+        names = {"provider_user_id": f"id-of-{account}", "provider_username": account}
     user = UserFactory()
     if paused is not None:
         CollectionStateFactory(user=user, paused=paused)
     return UserConnectionFactory(
         user=user,
         provider=provider,
-        provider_user_id=account,
-        provider_username=account,
         last_synced_at=None,
         scope="HEALTH_EXPORT HISTORICAL_DATA_EXPORT",
+        **names,
     )
 
 
