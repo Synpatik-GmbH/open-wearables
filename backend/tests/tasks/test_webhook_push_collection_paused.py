@@ -423,8 +423,12 @@ class TestGarminBackfillOfASharedAccount:
         linked = str(_connect("garmin", GARMIN_USER, paused=None).user_id)
         start_full_backfill(user_id)
         self._pause(db, user_id)
-        with patch(f"{BACKFILL}.emit_sync_completed", side_effect=ConnectionError) as closed:
+        with (
+            patch(f"{BACKFILL}.emit_sync_completed", side_effect=ConnectionError) as closed,
+            patch("app.utils.sentry_helpers.sentry_sdk.capture_exception") as reported,
+        ):
             assert trigger_next_pending_type(user_id) == SKIPPED
+        assert reported.call_count == 2
         assert [(str(call.args[0]), call.kwargs["status"]) for call in closed.call_args_list] == [
             (user_id, "unfinished"),
             (linked, "unfinished"),

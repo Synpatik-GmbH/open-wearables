@@ -63,6 +63,7 @@ from app.services.sync_status_service import (
     emit_sync_progress,
     emit_sync_started,
 )
+from app.utils.sentry_helpers import log_and_capture_error
 from app.utils.structured_logging import log_structured
 
 logger = getLogger(__name__)
@@ -175,14 +176,7 @@ def _close_stopped_run(user_id: str, source: SyncSource, *, primary_user_id: UUI
             primary_user_id=primary_user_id,
         )
     except Exception as exc:
-        log_structured(
-            logger,
-            "error",
-            "Could not close the stopped backfill run",
-            provider="garmin",
-            user_id=user_id,
-            error_code=type(exc).__name__,
-        )
+        log_and_capture_error(exc, logger, "Could not close the stopped backfill run", extra={"user_id": user_id})
 
 
 @shared_task

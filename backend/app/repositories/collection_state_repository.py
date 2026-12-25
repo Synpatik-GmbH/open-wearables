@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.models import CollectionCatchUp, CollectionState, User, UserConnection
 from app.schemas.auth import ConnectionStatus
 from app.utils.collection_limits import CollectionLimits
-from app.utils.structured_logging import log_structured
+from app.utils.sentry_helpers import log_and_capture_error
 
 logger = getLogger(__name__)
 
@@ -71,12 +71,8 @@ class CollectionStateRepository:
             with connection.begin_nested():
                 return read(connection)
         except Exception as e:
-            log_structured(
-                logger,
-                "error",
-                "Could not read the collection state; treated as not paused",
-                error_code=type(e).__name__,
-                **attributes,
+            log_and_capture_error(
+                e, logger, "Could not read the collection state; treated as not paused", extra=attributes
             )
             return None
 

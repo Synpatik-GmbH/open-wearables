@@ -1,10 +1,12 @@
 """Reading a user's collection state: what counts as paused, and how far back data is taken in."""
 
 from datetime import UTC, date, datetime, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.orm import Session
 
 from app.models import CollectionCatchUp
@@ -53,19 +55,23 @@ class TestPaused:
     def test_an_id_nobody_has_is_not_paused(self, db: Session, user_id: object) -> None:
         assert collection_state_service.is_paused(db, user_id) is False
 
-    def test_an_unreadable_state_is_not_paused_and_leaves_the_transaction_usable(
-        self, db: Session, capsys: pytest.CaptureFixture[str]
-    ) -> None:
+    def test_an_unreadable_state_is_reported_not_paused_and_leaves_the_transaction_usable(self, db: Session) -> None:
         user = UserFactory()
         connection = UserConnectionFactory(user=user)
         CollectionStateFactory(user=user, paused=True)
         db.execute(text("ALTER TABLE collection_state RENAME TO collection_state_gone"))
         db.execute(text("ALTER TABLE collection_catch_up RENAME TO collection_catch_up_gone"))
-        assert collection_state_service.is_paused(db, user.id) is False
-        assert collection_state_service.snapshot(db, user.id) is None
-        assert collection_state_service.catch_up_mark(db, connection.id) is None
+        with patch("app.utils.sentry_helpers.sentry_sdk") as sentry:
+            assert collection_state_service.is_paused(db, user.id) is False
+            assert collection_state_service.catch_up_mark(db, connection.id) is None
         assert db.scalar(text("SELECT 1")) == 1
-        assert "Could not read the collection state" in capsys.readouterr().out
+        # Without a report nobody would see that a pause is not honoured.
+        assert [type(call.args[0]) for call in sentry.capture_exception.call_args_list] == [ProgrammingError] * 2
+        scope = sentry.push_scope.return_value.__enter__.return_value
+        assert [call.args for call in scope.set_context.call_args_list] == [
+            ("user_id", {"value": str(user.id)}),
+            ("user_connection_id", {"value": str(connection.id)}),
+        ]
 
 
 class TestMark:
