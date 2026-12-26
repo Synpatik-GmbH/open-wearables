@@ -749,6 +749,7 @@ class Polar247Data(Base247DataTemplate):
                         recorded_at=datetime.fromisoformat(parsed.date).replace(tzinfo=timezone.utc),
                         value=parsed.heart_rate_variability_avg,
                         series_type=SeriesType.heart_rate_variability_rmssd,
+                        is_whole_day=True,
                     )
                 )
             # Bridge: likewise emit the Recharge average heart rate as a
@@ -769,6 +770,7 @@ class Polar247Data(Base247DataTemplate):
                         recorded_at=datetime.fromisoformat(parsed.date).replace(tzinfo=timezone.utc),
                         value=parsed.heart_rate_avg,
                         series_type=SeriesType.resting_heart_rate,
+                        is_whole_day=True,
                     )
                 )
         return scores, samples

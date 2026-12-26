@@ -512,6 +512,7 @@ class Garmin247Data(Base247DataTemplate):
                         series_type=series_type,
                         external_id=normalized_daily.get("garmin_summary_id"),
                         is_daily_total=daily_total_flag(series_type, is_daily=True),
+                        is_whole_day=True,
                     )
                 )
 
@@ -1086,6 +1087,7 @@ class Garmin247Data(Base247DataTemplate):
             category=HealthScoreCategory.BODY_BATTERY,
             value=max(valid),
             recorded_at=self._from_epoch_seconds(start_ts),
+            is_whole_day=True,
             zone_offset=offset_to_iso(raw_stress.get("startTimeOffsetInSeconds")),
         )
 
@@ -1199,6 +1201,7 @@ class Garmin247Data(Base247DataTemplate):
                     recorded_at=recorded_at,
                     zone_offset=zone_offset,
                     value=Decimal(str(avg_respiration)),
+                    is_whole_day=True,
                     series_type=SeriesType.respiratory_rate,
                     external_id=summary_id,
                 )
@@ -1275,6 +1278,7 @@ class Garmin247Data(Base247DataTemplate):
                     recorded_at=recorded_at,
                     zone_offset=zone_offset,
                     value=Decimal(str(avg_spo2)),
+                    is_whole_day=True,
                     series_type=SeriesType.oxygen_saturation,
                     external_id=summary_id,
                 )
@@ -1434,6 +1438,7 @@ class Garmin247Data(Base247DataTemplate):
                     recorded_at=recorded_at,
                     value=Decimal(str(vo2_max)),
                     series_type=SeriesType.vo2_max,
+                    is_whole_day=True,
                     external_id=summary_id,
                 )
             )
@@ -1449,6 +1454,7 @@ class Garmin247Data(Base247DataTemplate):
                     recorded_at=recorded_at,
                     value=Decimal(str(fitness_age)),
                     series_type=SeriesType.garmin_fitness_age,
+                    is_whole_day=True,
                     external_id=summary_id,
                 )
             )

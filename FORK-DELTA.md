@@ -568,3 +568,78 @@ Asked for by Calibra, 30 November 2026: a night as soon as it can be stored afte
 - keeping generic sleep, 11 mutants: never called, the late piece's own wrapper offered too, the late piece's generic never offered, called on every Apple merge, called for every provider (a source-less Health Connect piece), no gap before a covered stage, no tail after the last, the whole span dropped on any overlap, overlapping generic not joined, no stored-both trigger, time not added.
 
 **Deployment.** No migration; rollback is an image swap. **Drop when:** the 0.11.0 upgrade. Take upstream's `sleep_service.py`, `finalize_stale_sleep_task.py`, `sleep_state.py`, `device_types.py`, `config.py` lines and tests, drop the cross-writer merge with them, and delete this entry — after the adapter counts overlapping records once (above). The names match upstream's except the closing rule's (above): resolve to upstream's side only if the upgrade takes upstream's rule.
+
+## Collection paused for a user — 25 December 2026
+
+`PUT /api/v1/users/{user_id}/collection-state` pauses and resumes the collection of one user's
+data without touching connections, tokens or provider registrations. Net-new; migration
+`e5a2c7d94b18` adds `collection_state` (one row per user) and `collection_catch_up` (one mark per
+connection), both empty, and `xml_uploads.refused`, false for every upload recorded before. **A user
+without a row is collected exactly as before.**
+
+- The body is the whole state (`version`, `paused_from`, `paused_until`, `not_before`; null is
+  sent, never left out). Only a newer `version` replaces the stored one; the answer is the stored
+  version. A pause ends by itself at `paused_until`. A state that cannot be read counts as not paused.
+- `app/services/collection_state_service.py` is the one helper every way in asks. **A new way in
+  has to ask it too**, and a new writer has to go through the limits of
+  `wearable_history_ingress_repository.py`.
+
+| Way in | While paused |
+|---|---|
+| pull task, per connection | skipped before the shared-account lock and the call budget; the cursor stays; a historical pull leaves its start as a mark |
+| `/sync`, `/sync/historical`, the two live workout routes (`vendor_workouts.py`) | 409 |
+| Polar `/sync/last-night` | 200 `{"outcome": "refused", "reason": "collection_paused", "stored": 0}` |
+| provider messages | acknowledged, `{"status": "skipped", "reason": "collection_paused"}`; linked users are asked one by one; lost access, changed permissions and deletions (Whoop `*.deleted`, Strava activity delete) are processed, a deletion without moving the cursor |
+| Garmin backfill | asks for nothing; a run in progress ends and releases its locks, and every linked user who has not finished a run is started in its place; if another profile already holds the shared lock, its run is left alone |
+| phone upload | 503 before anything is written, so the phone keeps the data |
+| file import | 409, abort stays open; the storage message is acknowledged and the upload recorded as `failed` and `refused` |
+
+- **Data accepted before a pause is still processed, retries included; nothing that arrives during it
+  is taken in.** So the workers do not ask again. Accepted means: the route answered an import or
+  a phone upload with success or, with `APPLE_XML_UPLOAD_COMPLETION_MODE=sns`, the first storage
+  message for the file arrived (that answer to `multipart/complete` only says the file is stored).
+  That first message decides for good: when it comes again, during the pause or after it, a refused
+  file stays refused and an accepted one is queued again, as without a pause. The same export uploaded
+  again is a new file with a new key.
+  `TestAcceptedBeforeThePause` (imports) and
+  `test_an_upload_accepted_before_the_pause_is_processed_during_it` (phone) hold this.
+- A state or mark that cannot be read, and a stopped backfill run that cannot be closed, are
+  reported with `log_and_capture_error`.
+- **Afterwards:** the first live pull starts at the mark (`from_at`), never before 00:00
+  Europe/Berlin 90 days ago nor before `not_before`, and deletes the mark only if it was complete
+  and no later pause set it again. Only for providers that pull from `last_synced_at`
+  (`ProviderCapabilities.pulls_from_cursor`; Polar asks for fixed windows). A provider whose live
+  sync is set to webhook has no live pull, so nothing asks again for what a pause skipped.
+- **Complete** means that no data type failed and nothing was lost on the way. Most providers log a
+  failure to fetch, read or save and go on, so each such `except` calls `note_gap` (`pull_gaps.py`)
+  and the pull compares the count. No gap: a 404 ("nothing here"), a record that cannot be read, one
+  before the limits, one already stored. **A new `except` on a pull path that goes on has to call it
+  too**, also after an upstream merge; `test_pull_gaps.py` reads the code and names one that does not.
+  Otherwise the mark stays and is used again after 1, 2,
+  4, 8, 16, 24 and 24 hours: **at most eight pulls from one mark, over a little more than three
+  days**, then it is deleted with a warning. Pulls in between start at the cursor. `last_synced_at`
+  moves as it always did.
+- **Limits:** for a user with a row, during and after a pause, nothing that begins before those two
+  moments is taken in, of any kind. Whole-day values count by date: `is_daily_total`, or
+  `is_whole_day`, which the save path sets for a value or score stamped with its day and which is
+  never stored. **A new value of that kind has to set it.** A night counts whole by when sleep
+  begins, from the phone and in a file import, there also across the chunks the file is read in.
+  Stored rows can still be edited.
+- **Known limit: one night in several pieces.** Each phone upload is judged alone. If the piece that
+  holds the beginning lies before the limit and a later upload brings the rest, the rest is stored
+  as a shorter night. The same holds in a file whose later chunk brings an earlier piece.
+- **Known limit: an uploaded file that was not imported.** It is deleted as after a failed import,
+  by `delete_processed_files`, once the user's Apple source is past its first week. A user without
+  an Apple source keeps the file until there is one, as today.
+
+**API documentation.** `docs/dev-guides/pause-collection.mdx`, with the answers in the error, import, history and SDK pages.
+
+**Tests.** `test_collection_state.py`, `test_collection_paused_routes.py`,
+`test_collection_paused_file_import.py` (`tests/api/v1`), `test_collection_state_service.py`,
+`test_collection_state_migration.py`, `test_collection_limits_ingress.py` (`tests/services`),
+`test_sync_vendor_data_collection_paused.py`, `test_webhook_push_collection_paused.py`
+(`tests/tasks`), `test_pull_gaps.py` (`tests/providers`). `TestWithoutAState` and `TestWithoutARow` hold that a user without a row sees no change.
+
+**Deployment.** Migration `e5a2c7d94b18` before the code; both tables start empty and nothing
+changes until the route is called. Rollback is an image swap: the older code ignores the tables and
+the column, so a pause that is running stops being honoured.

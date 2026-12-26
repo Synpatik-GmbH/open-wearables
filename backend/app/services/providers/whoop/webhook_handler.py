@@ -166,6 +166,9 @@ class WhoopWebhookHandler(BaseWebhookHandler):
     # Async processing (called by Celery task)
     # ------------------------------------------------------------------
 
+    def removes_data(self, payload: dict[str, Any]) -> bool:
+        return str(payload.get("type")).endswith(".deleted")
+
     def process_payload(self, db: DbSession, payload: dict[str, Any], trace_id: str) -> dict[str, Any]:
         """Process a Whoop notify-only payload synchronously.
 
@@ -204,7 +207,7 @@ class WhoopWebhookHandler(BaseWebhookHandler):
             resource_id=resource_id,
         )
 
-        self.connection_repo.update_last_synced_at(db, connection)
+        self._mark_synced(db, connection, payload)
 
         if notification.type.is_delete_type:
             result = self._handle_deleted(db, notification.type, user_id, resource_id)

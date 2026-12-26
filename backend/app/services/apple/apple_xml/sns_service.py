@@ -18,6 +18,7 @@ from app.schemas.providers.apple.apple_xml import SNSNotification
 from app.schemas.responses.upload import UploadDataResponse
 from app.services.apple.apple_xml.aws_service import get_sns_client
 from app.services.apple.apple_xml.xml_upload_lifecycle import record_completed_upload
+from app.services.collection_state_service import collection_state_service
 from app.utils.structured_logging import log_structured
 
 logger = getLogger(__name__)
@@ -196,7 +197,21 @@ class SNSService:
 
             # 2.96.9.2 D-04: the upload is complete; track its file until it is deleted.
             with SessionLocal() as db:
-                record_completed_upload(db, bucket_name, object_key, user_id)
+                # FORK: the first message decides, and one that comes again gets the same answer.
+                # A refused file is treated as after a failed import: the clean-up deletes it once
+                # the user's Apple source is past its first week.
+                paused = collection_state_service.is_paused(db, user_id)
+                refused = record_completed_upload(db, bucket_name, object_key, user_id, refused=paused)
+            if refused:
+                log_structured(
+                    logger,
+                    "info",
+                    "Skipping the import: the upload completed while collection was paused for this user",
+                    provider="apple_xml",
+                    task="sns_notification",
+                    user_id=user_id,
+                )
+                continue
             process_aws_upload.delay(
                 bucket_name=bucket_name,
                 object_key=object_key,

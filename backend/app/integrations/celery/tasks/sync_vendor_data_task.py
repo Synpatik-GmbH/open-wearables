@@ -21,7 +21,9 @@ from app.schemas.sync_status import (
     SyncStage,
     SyncStatus,
 )
+from app.services.collection_state_service import COLLECTION_PAUSED, collection_state_service
 from app.services.providers.factory import ProviderFactory
+from app.services.providers.pull_gaps import pull_gaps
 from app.services.sync_coordination import (
     bind_primary_lease,
     clear_primary_lease,
@@ -39,8 +41,10 @@ from app.services.sync_status_service import (
     run_status_from,
     try_record_data_types,
 )
+from app.utils.collection_limits import CollectionLimits
 from app.utils.config_utils import format_duration
 from app.utils.context import trace_id_var
+from app.utils.dates import as_utc
 from app.utils.sentry_helpers import log_and_capture_error
 from app.utils.structured_logging import log_structured
 from app.utils.sync_params import build_sync_params
@@ -50,6 +54,7 @@ logger = getLogger(__name__)
 # Keys of load_and_save_all results that are not record counts, so they are not data
 # types either. Whoop reports a partial sleep fetch this way.
 _NON_COUNT_RESULT_KEYS = frozenset({"sleep_partial"})
+
 
 # FORK (2.96.6.1, spec R1): what a pull skipped by the provider's call budget reports.
 PULL_INTERVAL_SKIP = "pull_interval"
@@ -91,6 +96,10 @@ def cursor_after_failed_pull(last: datetime | None, run_start: datetime, now: da
     if last.tzinfo is None:
         last = last.replace(tzinfo=timezone.utc)
     return floor if last < floor else None
+
+
+def _parse_start(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def _include_in_periodic_pull(caps: Any, live_sync_mode: LiveSyncMode | None, is_historical: bool) -> bool:
@@ -223,6 +232,31 @@ def sync_vendor_data(
 
             for connection in connections:
                 provider_name = connection.provider
+
+                # FORK: before the shared-account lock and the call budget, neither of which a
+                # refused pull may spend. Asked for each connection, so a pause that starts while
+                # an earlier provider is being pulled is honoured for the next one.
+                collection = collection_state_service.snapshot(db, user_uuid)
+                if collection is not None and collection.paused:
+                    log_structured(
+                        logger,
+                        "info",
+                        "Skipping the pull: collection is paused for this user",
+                        provider=provider_name,
+                        task="sync_vendor_data",
+                        user_id=user_id,
+                    )
+                    # Nobody asks for history a second time, so what this pull would have asked for
+                    # is remembered for the first pull after the pause.
+                    if is_historical and start_date:
+                        collection_state_service.mark_refused_history(
+                            db, connection.id, _parse_start(start_date), collection.version
+                        )
+                    result.providers_synced[provider_name] = ProviderSyncResult(
+                        success=True, params={"skipped": COLLECTION_PAUSED}
+                    )
+                    continue
+
                 log_structured(
                     logger,
                     "info",
@@ -399,6 +433,14 @@ def sync_vendor_data(
                     data_type_outcomes: list[DataTypeOutcome] = []
                     applied_lookback: timedelta | None = None  # set when the lookback actually widened the window
 
+                    # FORK: read before anything is fetched. Only this version of the mark is
+                    # deleted below, so one that a new pause sets during the pull stays.
+                    catch_up = (
+                        collection_state_service.catch_up_mark(db, connection.id)
+                        if start_date is None and not is_historical
+                        else None
+                    )
+
                     # Resolve effective start: explicit arg > last_synced_at > now
                     # This ensures live syncs never re-pull history.
                     effective_start = start_date
@@ -422,11 +464,24 @@ def sync_vendor_data(
                             effective_start = datetime.now(timezone.utc).isoformat()
 
                     # effective_start is always set above; parse into datetime objects
-                    start_dt = datetime.fromisoformat(effective_start.replace("Z", "+00:00"))
+                    start_dt = _parse_start(effective_start)
                     end_dt = datetime.now(timezone.utc)
                     if end_date:
                         with suppress(ValueError):
                             end_dt = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
+
+                    # FORK: the window is changed only for a user with a collection state or a mark.
+                    if collection is not None or catch_up is not None:
+                        limits = collection.limits if collection else CollectionLimits.at(end_dt, None)
+                        wanted = as_utc(start_dt)
+                        if catch_up is not None and strategy.capabilities.pulls_from_cursor:
+                            wanted = min(wanted, catch_up.from_at)
+                        # A window that ends before the limit is left alone: nothing of it is stored.
+                        if wanted < limits.start < as_utc(end_dt):
+                            wanted = limits.start
+                        if wanted != as_utc(start_dt):
+                            start_dt = as_utc(wanted)
+                            effective_start = start_dt.isoformat()
 
                     # FORK (2.96.6.1, spec cause 4): a provider may refuse the pull until it is
                     # ready (Polar: until Polar accepted the user's registration). The refusal is a
@@ -449,6 +504,11 @@ def sync_vendor_data(
                     # FORK (2.96.6.1, spec R1): set when a failure means the rest of the pull would
                     # fail the same way (Polar's 429). Nothing more is asked for.
                     stopped: str | None = None
+
+                    # FORK: what the pull from a mark must not miss. Counted before the first request.
+                    gaps_before = pull_gaps()
+                    if catch_up is not None and not_ready is None:
+                        collection_state_service.count_catch_up(db, connection.id, catch_up)
 
                     # Sync workouts
                     if strategy.workouts and not_ready is None:
@@ -639,6 +699,10 @@ def sync_vendor_data(
                     if not is_historical:
                         if not any(o.status == SyncStatus.FAILED for o in data_type_outcomes):
                             user_connection_repo.update_last_synced_at(db, connection)
+                            # Most providers log a failure to fetch, read or save and go on, so no outcome
+                            # is FAILED. The cursor moves as ever; the mark stays for another attempt.
+                            if catch_up is not None and pull_gaps() == gaps_before:
+                                collection_state_service.clear_mark(db, connection.id, catch_up)
                         elif (
                             held := cursor_after_failed_pull(
                                 connection.last_synced_at, start_dt, datetime.now(timezone.utc)

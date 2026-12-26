@@ -131,7 +131,9 @@ The API uses different response formats depending on the endpoint type:
 - `400 Bad Request` - Invalid request parameters
 - `401 Unauthorized` - Authentication required or invalid
 - `404 Not Found` - Resource not found
+- `409 Conflict` - Not possible in the current state, for example while [collection is paused](/dev-guides/pause-collection)
 - `500 Internal Server Error` - Server error
+- `503 Service Unavailable` - Temporarily not possible; keep the data and retry
 
 ## Pagination
 

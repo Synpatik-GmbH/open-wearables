@@ -11,6 +11,7 @@ from app.database import DbSession
 from app.integrations.celery.tasks.process_sdk_upload_task import process_sdk_upload
 from app.schemas.providers.mobile_sdk import SyncRequest
 from app.schemas.responses.upload import UploadDataResponse
+from app.services.collection_state_service import COLLECTION_PAUSED_DETAIL, collection_state_service
 from app.services.raw_payload_storage import put_payload_to_s3, store_raw_payload
 from app.services.sdk.sleep_service import load_sleep_state
 from app.services.sdk.wearable_history import sanitize_sdk_payload
@@ -68,7 +69,8 @@ def sync_sdk_data(
     Raises:
         HTTPException: 403 if token doesn't match user_id, 400 if provider unsupported, 400 if a
         frozen source's payload has an invalid envelope (its history gate parses it here).
-        Other payload validation runs async in the worker, not here.
+        Other payload validation runs async in the worker, not here. 503 while collection is
+        paused for the user.
     """
     if auth.auth_type == "sdk_token" and (not auth.user_id or str(auth.user_id) != user_id):
         raise HTTPException(
@@ -91,6 +93,12 @@ def sync_sdk_data(
     # The worker and import service re-read the provider from the payload, so the
     # canonical slug has to replace the alias here rather than travel alongside it.
     body["provider"] = provider
+
+    # A 5xx, not a 4xx: the phone keeps the data and sends it again after the pause. Before
+    # anything is written.
+    if collection_state_service.is_paused(db, user_id):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=COLLECTION_PAUSED_DETAIL)
+
     try:
         wearable_history_sources_service.begin_source(db, uuid.UUID(user_id), provider)
         db.commit()

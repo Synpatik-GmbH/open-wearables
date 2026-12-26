@@ -51,14 +51,21 @@ class HealthScoreRepository(CrudRepository[HealthScore, HealthScoreCreate, Healt
         return results, total_count
 
     def create(self, db_session: DbSession, creator: HealthScoreCreate) -> HealthScore | None:
-        """FORK (R-2026-10-23-f, R-2026-10-26-d): no temperature component is stored."""
+        """FORK (R-2026-10-23-f, R-2026-10-26-d): no temperature component is stored.
+
+        None for a score from before the user's collection limits.
+        """
+        if not WearableHistoryIngressRepository(db_session).score_within_limits(creator):
+            return None
         return super().create(db_session, without_not_kept_components(creator))
 
     def bulk_create(self, db_session: DbSession, creators: list[HealthScoreCreate]) -> None:
         """Bulk insert health scores, doing nothing on conflict with the unique constraint."""
         gate = WearableHistoryIngressRepository(db_session)
         # FORK (R-2026-10-23-f, R-2026-10-26-d): no temperature component is stored.
-        creators = [without_not_kept_components(c) for c in creators if gate.score_admitted(c)]
+        creators = [
+            without_not_kept_components(c) for c in creators if gate.score_within_limits(c) and gate.score_admitted(c)
+        ]
         if not creators:
             return
 

@@ -6,13 +6,10 @@ from uuid import UUID
 import sentry_sdk
 from sqlalchemy.orm import Session
 
-from app.config import settings
-from app.constants.series_types.sdk import get_apple_sleep_phase, get_series_type_from_metric_type
+from app.constants.series_types.sdk import get_series_type_from_metric_type
 from app.repositories.wearable_history_ingress_repository import WearableHistoryIngressRepository
-from app.schemas.providers.mobile_sdk import SLEEP_START_STATES, SleepStateStage
-from app.services.sdk.sleep_stages import normalized_sleep_window, ordered_sleep_stages
+from app.services.sdk.sleep_stages import join_into_nights, normalized_sleep_window, ordered_sleep_stages
 from app.services.sdk.sync_request_parser import parse_sync_request
-from app.utils.sleep_interval import interval_gap
 from app.utils.structured_logging import log_structured
 
 if TYPE_CHECKING:
@@ -28,13 +25,15 @@ def _without_sdk_request(event: "Event", _hint: "Hint") -> "Event":
 
 
 def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None) -> dict:
-    """Run before payload persistence and again on worker delivery. Provisional imports stay whole."""
+    """Run before payload persistence and again on worker delivery. Provisional imports stay whole,
+    unless the user has a collection state: then what is older than its limits is taken out."""
     gate = WearableHistoryIngressRepository(db)
     provider = raw.get("provider")
     if not isinstance(provider, str):
         return raw  # Envelope validation remains with the importer; no records are persisted.
     source = gate.source((member, provider))
-    if source is None or gate.now < source.freeze_at:
+    provisional = source is None or gate.now < source.freeze_at
+    if provisional and gate.limits(SimpleNamespace(user_id=member)) is None:
         return raw
     request, dropped = parse_sync_request(raw)
     if dropped:
@@ -70,38 +69,7 @@ def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None
             )
         )
     stages = ordered_sleep_stages(request.data.sleep)
-    for item in stages:
-        phase = get_apple_sleep_phase(item.stage)
-        if phase is None or item.endDate <= item.startDate:
-            continue
-        near = next(
-            (
-                r
-                for r in reversed(intervals)
-                if interval_gap(item.startDate, item.endDate, r.start_datetime, r.end_datetime)
-                <= settings.sleep_end_gap_minutes * 60
-            ),
-            None,
-        )
-        stage = SleepStateStage(stage=phase.value, start_time=item.startDate, end_time=item.endDate)
-        if near is not None:
-            near.stages.append(stage)
-            near.start_datetime = min(near.start_datetime, item.startDate)
-            near.end_datetime = max(near.end_datetime, item.endDate)
-            if item.zoneOffset and not near.zone_offset:
-                near.zone_offset = item.zoneOffset
-        elif phase in SLEEP_START_STATES:
-            intervals.append(
-                SimpleNamespace(
-                    category="sleep",
-                    user_id=member,
-                    provider=provider,
-                    start_datetime=item.startDate,
-                    end_datetime=item.endDate,
-                    zone_offset=item.zoneOffset,
-                    stages=[stage],
-                )
-            )
+    join_into_nights(intervals, stages, category="sleep", user_id=member, provider=provider)
     normalized_intervals = []
     admitted_intervals = []
     for raw_interval in intervals:
@@ -110,7 +78,7 @@ def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None
         )
         normalized = SimpleNamespace(**{**vars(raw_interval), "start_datetime": start, "end_datetime": end})
         normalized_intervals.append(normalized)
-        if gate.event_admitted(normalized):
+        if gate.event_within_limits(normalized) and gate.event_admitted(normalized):
             admitted_intervals.append(raw_interval)
     # Keep wrappers of an admitted night for the existing in-bed arithmetic; only
     # its cleaned window supplies night placement and physiology association.
@@ -119,20 +87,19 @@ def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None
         for s in stages
         if any(r.start_datetime <= s.startDate and s.endDate <= r.end_datetime for r in admitted_intervals)
     ]
-    request.data.workouts = [
-        w
-        for w in request.data.workouts
-        if gate.event_admitted(
-            SimpleNamespace(
-                category="workout",
-                user_id=member,
-                provider=provider,
-                start_datetime=w.startDate,
-                end_datetime=w.endDate,
-                zone_offset=w.zoneOffset,
-            )
+    workouts = []
+    for w in request.data.workouts:
+        workout_record = SimpleNamespace(
+            category="workout",
+            user_id=member,
+            provider=provider,
+            start_datetime=w.startDate,
+            end_datetime=w.endDate,
+            zone_offset=w.zoneOffset,
         )
-    ]
+        if gate.event_within_limits(workout_record) and gate.event_admitted(workout_record):
+            workouts.append(w)
+    request.data.workouts = workouts
     # These opaque extensions have no normalized consumers. They can contain additional
     # dated observations, so they cannot bypass the frozen record admission boundary.
     for workout in request.data.workouts:
@@ -151,7 +118,8 @@ def sanitize_sdk_payload(db: Session, member: UUID, raw: dict, state: Any = None
             recorded_at=item.startDate,
             zone_offset=item.zoneOffset,
         )
-        candidates.append((item, sample))
+        if gate.sample_within_limits(sample):
+            candidates.append((item, sample))
     gate.prime_samples([sample for _, sample in candidates])
     kept = []
     for item, sample in candidates:

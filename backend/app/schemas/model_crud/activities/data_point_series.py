@@ -35,6 +35,9 @@ class TimeSeriesSampleCreate(TimeSeriesSampleBase):
     provider: str | None = None
     user_connection_id: UUID | None = None
     software_version: str | None = None
+    # FORK: a value for a whole day, stamped with that day and not with a moment in it. Read where data
+    # comes in (``CollectionLimits``), never stored. A daily total is one without saying so.
+    is_whole_day: bool = Field(False, exclude=True)
 
 
 class TimeSeriesSampleUpdate(TimeSeriesSampleBase):

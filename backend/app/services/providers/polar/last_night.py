@@ -14,7 +14,7 @@ The answer is ``{"outcome", "reason", "stored"}``:
 
 - ``fetched``: Polar was asked; ``stored`` counts the night and the Recharge results stored.
 - ``refused``: Polar was not asked; ``reason`` is ``not_connected``, ``registration_pending``,
-  ``too_soon`` or ``daily_cap``.
+  ``collection_paused``, ``too_soon`` or ``daily_cap``.
 - ``failed``: Polar was asked and a call failed; ``reason`` is its code. What was stored before the
   failure is counted.
 """
@@ -27,6 +27,7 @@ from app.database import DbSession
 from app.repositories.user_connection_repository import UserConnectionRepository
 from app.schemas.enums import ProviderName
 from app.schemas.sync_status import DataTypeFailure
+from app.services.collection_state_service import COLLECTION_PAUSED, collection_state_service
 from app.services.providers.polar.data_247 import Polar247Data
 from app.services.providers.polar.oauth import polar_registration_pending
 from app.services.providers.polar.pull_budget import RATE_LIMITED, claim_on_open
@@ -58,6 +59,8 @@ def ask_polar_for_last_night(db: DbSession, data_247: Polar247Data, user_id: UUI
     # Polar serves nothing for a user it has not accepted (spec cause 4).
     if polar_registration_pending(db, connection.id):
         return _answer(REFUSED, REGISTRATION_PENDING)
+    if collection_state_service.is_paused(db, user_id):
+        return _answer(REFUSED, COLLECTION_PAUSED)
 
     now = datetime.now(timezone.utc)
     if (refused := claim_on_open(db, connection.id, now)) is not None:

@@ -21,6 +21,7 @@ from app.schemas.providers.strava import (
     StravaStreamSet,
 )
 from app.services.event_record_service import event_record_service
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.strava.coverage import STREAM_KEY_SERIES_TYPE, STREAM_KEYS_PARAM
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.timeseries_service import timeseries_service
@@ -86,6 +87,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                 page += 1
 
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",
@@ -328,6 +330,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                 activity.device_name or "",
             )
         except Exception as exc:
+            note_gap(exc)
             log_and_capture_error(
                 exc,
                 self.logger,
@@ -345,6 +348,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
             nested.commit()
             return len(samples)
         except Exception as exc:
+            note_gap(exc)
             nested.rollback()
             log_and_capture_error(
                 exc,
@@ -397,6 +401,7 @@ class StravaWorkouts(BaseWorkoutsTemplate):
                 activity = StravaActivityJSON(**raw) if isinstance(raw, dict) else raw
                 parsed_activities.append(activity)
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",

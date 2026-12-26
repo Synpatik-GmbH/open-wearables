@@ -103,6 +103,10 @@ class ProviderCapabilities:
     max_historical_days:
         Hard upper limit on how far back the provider allows data to be
         fetched. ``None`` means no known limit. Garmin: 30 days.
+    pulls_from_cursor:
+        A live pull asks for what is new since ``last_synced_at``. ``False`` for a
+        provider whose pull asks for fixed windows whatever that time is; such a
+        pull is not sent back to where a collection pause began. Currently: Polar.
     """
 
     rest_pull: bool = False
@@ -115,6 +119,7 @@ class ProviderCapabilities:
     webhook_subscription_per_user: bool = False
     webhook_inbound_secret: bool = False
     max_historical_days: int | None = None
+    pulls_from_cursor: bool = True
 
     def __post_init__(self) -> None:
         if self.webhook_stream and self.webhook_ping:

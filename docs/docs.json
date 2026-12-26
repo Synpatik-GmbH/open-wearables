@@ -140,6 +140,7 @@
             "group": "Developer Guides",
             "pages": [
               "dev-guides/integration-guide",
+              "dev-guides/pause-collection",
               "dev-guides/how-to-add-new-provider",
               "dev-guides/data-migrations",
               "dev-guides/pseudonymise-svix-user-channels",
@@ -214,7 +215,8 @@
               "GET /api/v1/users/{user_id}/connections",
               "GET /api/v1/users/{user_id}/wearable-history-sources",
               "DELETE /api/v1/users/{user_id}/connections/{provider}",
-              "DELETE /api/v1/users/{user_id}/connections/{provider}/data"
+              "DELETE /api/v1/users/{user_id}/connections/{provider}/data",
+              "PUT /api/v1/users/{user_id}/collection-state"
             ]
           },
           {

@@ -20,6 +20,8 @@ from factory import LazyAttribute, LazyFunction, Sequence
 from app.models import (
     ApiKey,
     Application,
+    CollectionCatchUp,
+    CollectionState,
     DataPointSeries,
     DataSource,
     Developer,
@@ -440,6 +442,35 @@ class UserConnectionFactory(BaseFactory):
                 session, user.id, provider, [source.connection_day - timedelta(days=i) for i in range(29)]
             )
         return connection
+
+
+class CollectionStateFactory(BaseFactory):
+    """A user's collection state. An ended pause by default; ``paused=True`` for one that runs."""
+
+    class Meta:
+        model = CollectionState
+
+    version = 1
+
+    class Params:
+        paused = factory.Trait(
+            paused_from=LazyFunction(lambda: datetime.now(timezone.utc) - timedelta(days=2)),
+            paused_until=LazyFunction(lambda: datetime.now(timezone.utc) + timedelta(days=30)),
+        )
+
+    @classmethod
+    def _create(cls, model_class: type[CollectionState], *args: Any, **kwargs: Any) -> CollectionState:
+        user = kwargs.pop("user", None) or UserFactory()
+        return super()._create(model_class, *args, user_id=user.id, **kwargs)
+
+
+class CollectionCatchUpFactory(BaseFactory):
+    """A mark on a connection: its next pull has to start at ``from_at``."""
+
+    class Meta:
+        model = CollectionCatchUp
+
+    version = 1
 
 
 class EventRecordFactory(BaseFactory):

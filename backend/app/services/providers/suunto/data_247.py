@@ -29,6 +29,7 @@ from app.schemas.model_crud.activities import (
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
 from app.services.providers.api_client import make_authenticated_request
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.suunto.coverage import ACTIVITY_SERIES, DAILY_STAT_SERIES, SLEEP_SERIES
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
@@ -138,6 +139,7 @@ class Suunto247Data(Base247DataTemplate):
                 if isinstance(response, list):
                     all_data.extend(response)
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "warning",
@@ -297,6 +299,7 @@ class Suunto247Data(Base247DataTemplate):
             if stored is None:
                 return False
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",
@@ -349,6 +352,7 @@ class Suunto247Data(Base247DataTemplate):
             timeseries_service.bulk_create_samples(db, samples)
             db.commit()
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger,
@@ -469,6 +473,7 @@ class Suunto247Data(Base247DataTemplate):
                 if normalized:
                     total_count += self.save_recovery_data(db, user_id, normalized)
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -623,6 +628,7 @@ class Suunto247Data(Base247DataTemplate):
                 if isinstance(response, list):
                     all_data.extend(response)
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "warning",
@@ -732,6 +738,7 @@ class Suunto247Data(Base247DataTemplate):
                 else:
                     skipped += 1
             except Exception as e:
+                note_gap(e, one_record=True)
                 skipped += 1
                 log_structured(
                     self.logger,
@@ -777,6 +784,7 @@ class Suunto247Data(Base247DataTemplate):
             results["sleep_sessions_synced"] = saved
             results["sleep_sessions_skipped"] = skipped
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",
@@ -790,6 +798,7 @@ class Suunto247Data(Base247DataTemplate):
         try:
             results["recovery_samples_synced"] = self.load_and_save_recovery(db, user_id, start_dt, end_dt)
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",
@@ -805,6 +814,7 @@ class Suunto247Data(Base247DataTemplate):
             normalized_activity = self.normalize_activity_samples(raw_activity, user_id)
             results["activity_samples_synced"] = self.save_activity_samples(db, user_id, normalized_activity)
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",
@@ -820,6 +830,7 @@ class Suunto247Data(Base247DataTemplate):
             normalized_daily = [self.normalize_daily_activity(item, user_id) for item in raw_daily]
             results["daily_activity_synced"] = self.save_daily_activity_statistics(db, user_id, normalized_daily)
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",

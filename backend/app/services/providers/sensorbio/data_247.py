@@ -24,6 +24,7 @@ from app.schemas.providers.sensorbio import (
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
 from app.services.providers.api_client import make_authenticated_request
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.sensorbio.coverage import (
     ACTIVITY_SAMPLE_SERIES,
     DAILY_ACTIVITY_SERIES,
@@ -135,6 +136,7 @@ class SensorBio247Data(Base247DataTemplate):
                 if isinstance(records, list):
                     all_sleep_data.extend(records)
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "warning",
@@ -252,6 +254,7 @@ class SensorBio247Data(Base247DataTemplate):
             event_record_service.create_detail(db, detail, detail_type="sleep")
             return True
         except Exception as e:
+            note_gap(e)
             log_structured(
                 self.logger,
                 "error",
@@ -272,6 +275,7 @@ class SensorBio247Data(Base247DataTemplate):
                 if self.save_sleep_data(db, user_id, normalized):
                     count += 1
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -306,6 +310,7 @@ class SensorBio247Data(Base247DataTemplate):
                     record["date"] = record.get("date") or current_date.isoformat()
                     all_scores.append(record)
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "warning",
@@ -375,6 +380,7 @@ class SensorBio247Data(Base247DataTemplate):
                     recorded_at=timestamp,
                     value=Decimal(str(value)),
                     series_type=series_type,
+                    is_whole_day=True,
                 )
             )
 
@@ -383,6 +389,7 @@ class SensorBio247Data(Base247DataTemplate):
             try:
                 metrics_synced = int(timeseries_service.bulk_create_samples(db, samples))
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "warning",
@@ -437,6 +444,7 @@ class SensorBio247Data(Base247DataTemplate):
                 health_score_service.bulk_create(db, health_scores)
                 scores_synced = len(health_scores)
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "warning",
@@ -462,6 +470,7 @@ class SensorBio247Data(Base247DataTemplate):
                 totals["metrics_synced"] += counts["metrics_synced"]
                 totals["scores_synced"] += counts["scores_synced"]
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -516,6 +525,7 @@ class SensorBio247Data(Base247DataTemplate):
                 if not (response.get("links") or {}).get("next"):
                     break
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",
@@ -580,6 +590,7 @@ class SensorBio247Data(Base247DataTemplate):
             try:
                 timeseries_service.bulk_create_samples(db, all_samples)
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",
@@ -612,6 +623,7 @@ class SensorBio247Data(Base247DataTemplate):
                 if isinstance(response, dict) and "metrics" in response:
                     all_stats.append(response)
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "warning",
@@ -678,6 +690,7 @@ class SensorBio247Data(Base247DataTemplate):
             try:
                 timeseries_service.bulk_create_samples(db, samples)
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",
@@ -702,6 +715,7 @@ class SensorBio247Data(Base247DataTemplate):
                     continue
                 total_count += self.save_daily_activity(db, user_id, normalized)
             except Exception as e:
+                note_gap(e, one_record=True)
                 log_structured(
                     self.logger,
                     "warning",
@@ -744,6 +758,7 @@ class SensorBio247Data(Base247DataTemplate):
             results["sleep_sessions_synced"] = self.load_and_save_sleep(db, user_id, start_time, end_time)
             db.commit()
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger, "error", f"Failed to sync sleep data: {e}", provider="sensorbio", task="load_and_save_all"
@@ -755,6 +770,7 @@ class SensorBio247Data(Base247DataTemplate):
             results["recovery_scores_synced"] = recovery_counts["scores_synced"]
             db.commit()
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger,
@@ -770,6 +786,7 @@ class SensorBio247Data(Base247DataTemplate):
             results["activity_samples_synced"] = self.save_activity_samples(db, user_id, normalized_activity)
             db.commit()
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger,
@@ -783,6 +800,7 @@ class SensorBio247Data(Base247DataTemplate):
             results["daily_activity_synced"] = self.load_and_save_daily_activity(db, user_id, start_time, end_time)
             db.commit()
         except Exception as e:
+            note_gap(e)
             db.rollback()
             log_structured(
                 self.logger,

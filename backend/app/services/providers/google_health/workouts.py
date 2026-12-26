@@ -28,6 +28,7 @@ from app.services.providers.google_health.helpers import (
     zone_offset_from,
 )
 from app.services.providers.google_health.history_window import history_window
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.raw_payload_storage import store_raw_payload
@@ -180,6 +181,7 @@ class GoogleHealthApiWorkouts(BaseWorkoutsTemplate):
                 # FORK (Calibra 2.72.2, design D-04): a retriable history error leaves the loader,
                 # so the sync records workouts as failed and holds the cursor; others are skipped.
                 raise_if_history_retriable(e)
+                note_gap(e, one_record=True)
                 log_and_capture_error(
                     e,
                     self.logger,

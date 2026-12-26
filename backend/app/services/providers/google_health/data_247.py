@@ -53,6 +53,7 @@ from app.services.providers.google_health.helpers import (
 from app.services.providers.google_health.history_window import HistoryWindow, berlin_midnight, history_window
 from app.services.providers.google_health.metrics import DERIVED_DAILY_METRICS, METRICS
 from app.services.providers.google_health.sleep import GoogleHealthApiSleep
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_247_data import Base247DataTemplate
 from app.services.providers.templates.base_oauth import BaseOAuthTemplate
 from app.services.raw_payload_storage import store_raw_payload
@@ -123,6 +124,7 @@ class GoogleHealth247Data(Base247DataTemplate):
                         counts = timeseries_service.bulk_create_samples(db, samples) if samples else None
                     db.commit()
                 except Exception as e:
+                    note_gap(e)
                     db.rollback()
                     self._log_metric_failure(metric.data_type, user_id, e)
                     self._record_failure(results, failures, metric.data_type, e)
@@ -138,6 +140,7 @@ class GoogleHealth247Data(Base247DataTemplate):
                     counts = timeseries_service.bulk_create_samples(db, samples) if samples else None
                 db.commit()
             except Exception as e:
+                note_gap(e)
                 db.rollback()
                 self._log_metric_failure(derived.name, user_id, e)
                 self._record_failure(results, failures, derived.name, e)
@@ -152,6 +155,7 @@ class GoogleHealth247Data(Base247DataTemplate):
             db.commit()
             succeeded += 1
         except Exception as e:
+            note_gap(e)
             db.rollback()
             self._log_metric_failure("sleep", user_id, e)
             self._record_failure(results, failures, "sleep", e)
@@ -589,6 +593,7 @@ class GoogleHealth247Data(Base247DataTemplate):
             # Only SUM series carry the daily-vs-intraday distinction; for AVG/MAX it stays None,
             # or bucketed /timeseries reads would drop the daily rows as "totals" (see daily_total_flag).
             is_daily_total=daily_total_flag(series_type, is_daily_total),
+            is_whole_day=is_daily_total,
             external_id=(
                 f"{series_type.value}:{recorded_at.isoformat()}" if series_type is SeriesType.active_energy else None
             ),

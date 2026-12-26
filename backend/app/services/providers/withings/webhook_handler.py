@@ -19,6 +19,7 @@ from app.schemas.auth import LiveSyncMode
 from app.schemas.providers.withings import WithingsNotification
 from app.schemas.sync_status import SyncStatus
 from app.services import sync_status_service
+from app.services.collection_state_service import COLLECTION_PAUSED, collection_state_service
 from app.services.outgoing_webhooks.events import on_connection_revoked
 from app.services.providers.templates.base_webhook_handler import BaseWebhookHandler
 from app.services.providers.withings.data_247 import Withings247Data
@@ -154,6 +155,10 @@ class WithingsWebhookHandler(BaseWebhookHandler):
 
     # ---------------------- async processing (Celery worker) ----------------------
 
+    def without_paused(self, db: DbSession, payload: Any) -> Any:
+        """Left to ``process_payload``: an account can be linked to several users, and lost access is processed."""
+        return payload
+
     def process_payload(self, db: DbSession, payload: Any, trace_id: str) -> dict[str, Any]:
         """Fetch and persist the data referenced by a notification.
 
@@ -178,6 +183,9 @@ class WithingsWebhookHandler(BaseWebhookHandler):
         connections = self.connection_repo.get_all_by_provider_user_id(db, "withings", notification.userid)
         if not connections:
             return {"status": "user_not_found", "withings_user_id": notification.userid}
+        connections = [c for c in connections if not collection_state_service.is_paused(db, c.user_id)]
+        if not connections:
+            return {"status": "skipped", "reason": COLLECTION_PAUSED}
 
         saved = 0
         user_ids: list[str] = []

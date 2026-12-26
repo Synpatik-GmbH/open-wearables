@@ -25,5 +25,7 @@ class XmlUpload(BaseDbModel):
     bucket: Mapped[str] = mapped_column(String(255), nullable=False)
     object_key: Mapped[str] = mapped_column(String(1024), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False, server_default=text("'pending_import'"))
+    # FORK: the upload completed while collection was paused for the user, and is never imported.
+    refused: Mapped[bool] = mapped_column(server_default=text("false"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"), nullable=False)

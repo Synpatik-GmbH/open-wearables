@@ -16,6 +16,7 @@ from app.schemas.model_crud.activities import (
 )
 from app.schemas.providers.oura import OuraWorkoutCollectionJSON, OuraWorkoutJSON
 from app.services.event_record_service import event_record_service
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.dates import offset_to_iso
@@ -69,6 +70,7 @@ class OuraWorkouts(BaseWorkoutsTemplate):
                     break
 
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",

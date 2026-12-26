@@ -17,6 +17,7 @@ from app.schemas.model_crud.activities.zones import HRZone, HRZones
 from app.schemas.providers.whoop import WhoopWorkoutCollectionJSON, WhoopWorkoutJSON
 from app.services.event_record_service import event_record_service
 from app.services.health_score_service import health_score_service
+from app.services.providers.pull_gaps import note_gap
 from app.services.providers.templates.base_workouts import BaseWorkoutsTemplate
 from app.services.raw_payload_storage import store_raw_payload
 from app.utils.conversion import kilojoules_to_kcal
@@ -79,6 +80,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                     break
 
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",
@@ -416,6 +418,7 @@ class WhoopWorkouts(BaseWorkoutsTemplate):
                     break
 
             except Exception as e:
+                note_gap(e)
                 log_structured(
                     self.logger,
                     "error",

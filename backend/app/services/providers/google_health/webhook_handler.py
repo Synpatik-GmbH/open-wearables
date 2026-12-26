@@ -167,6 +167,14 @@ class GoogleWebhookHandler(BaseWebhookHandler):
     # Async processing (called by the process_webhook_push Celery task)
     # ------------------------------------------------------------------
 
+    def without_paused(self, db: DbSession, payload: dict[str, Any] | list[Any]) -> dict[str, Any] | list[Any] | None:
+        """A batch can hold notifications for several users; only a paused user's are taken out."""
+        if not isinstance(payload, list):
+            return super().without_paused(db, payload)
+        due = [item for item in payload if super(GoogleWebhookHandler, self).without_paused(db, item) is not None]
+        # An empty batch from Google is not a paused one.
+        return due if due or not payload else None
+
     def process_payload(self, db: DbSession, payload: dict[str, Any] | list[Any], trace_id: str) -> dict[str, Any]:
         """Process one notification or a batch; Google sends data notifications as an array."""
         items = payload if isinstance(payload, list) else [payload]

@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Request, Response, UploadFile, sta
 from pydantic import ValidationError
 
 from app.config import settings
+from app.database import DbSession
 from app.integrations.celery.tasks.process_aws_upload_task import complete_and_process_aws_upload
 from app.integrations.celery.tasks.process_xml_upload_task import process_xml_upload
 from app.schemas.providers.apple.apple_xml import (
@@ -26,6 +27,7 @@ from app.services.apple.apple_xml.aws_service import require_bucket_name
 from app.services.apple.apple_xml.multipart_upload_service import multipart_upload_service
 from app.services.apple.apple_xml.presigned_url_service import presigned_url_service
 from app.services.apple.apple_xml.sns_service import sns_service
+from app.services.collection_state_service import collection_state_service
 
 router = APIRouter()
 
@@ -34,9 +36,11 @@ router = APIRouter()
 def import_xml_presigned_url(
     user_id: str,
     request: PresignedURLRequest,
+    db: DbSession,
     _api_key: ApiKeyDep,
 ) -> PresignedURLResponse:
     """Generate presigned URL for XML file upload and trigger processing task."""
+    collection_state_service.refuse_if_paused(db, user_id)
     return presigned_url_service.create_presigned_url(user_id, request)
 
 
@@ -47,9 +51,11 @@ def import_xml_presigned_url(
 def create_multipart_upload(
     user_id: str,
     request: MultipartCreateRequest,
+    db: DbSession,
     _api_key: ApiKeyDep,
 ) -> MultipartCreateResponse:
     """Start a multipart upload for a (potentially very large) XML file to S3/MinIO."""
+    collection_state_service.refuse_if_paused(db, user_id)
     return multipart_upload_service.create_upload(
         user_id=user_id,
         filename=request.filename,
@@ -64,9 +70,11 @@ def create_multipart_upload(
 def sign_multipart_parts(
     user_id: str,
     request: MultipartSignRequest,
+    db: DbSession,
     _api_key: ApiKeyDep,
 ) -> MultipartSignResponse:
     """Presign upload URLs for a batch of parts of an in-progress multipart upload."""
+    collection_state_service.refuse_if_paused(db, user_id)
     return multipart_upload_service.sign_upload_parts(
         user_id=user_id,
         key=request.key,
@@ -84,6 +92,7 @@ def complete_multipart_upload(
     user_id: str,
     request: MultipartCompleteRequest,
     response: Response,
+    db: DbSession,
     _api_key: ApiKeyDep,
 ) -> MultipartCompleteResponse:
     """Finalize an SNS upload, or queue client-driven finalization and processing.
@@ -91,6 +100,7 @@ def complete_multipart_upload(
     When ``APPLE_XML_UPLOAD_COMPLETION_MODE`` is ``"sns"`` the import task is instead
     triggered by the S3 bucket event, so this endpoint only finalizes the object.
     """
+    collection_state_service.refuse_if_paused(db, user_id)
     if settings.apple_xml_upload_completion_mode == "client":
         bucket_name = multipart_upload_service.validate_completion_request(
             user_id,
@@ -155,9 +165,11 @@ def abort_multipart_upload(
 def import_xml_file(
     user_id: str,
     file: UploadFile,
+    db: DbSession,
     _api_key: ApiKeyDep,
 ) -> dict[str, str]:
     """Import XML file into the database."""
+    collection_state_service.refuse_if_paused(db, user_id)
     file_contents = file.file.read()
     filename = file.filename or "upload.xml"
 
